@@ -3,6 +3,8 @@
 import React, { useEffect, useState } from "react";
 import Image from "next/image";
 import { signOut, useSession } from "next-auth/react";
+import { SnookaLogo } from "@/components/SnookaLogo";
+import { normalizePhoneNumber } from "@/components/ui/MotionPrimitives";
 import {
   User,
   Phone,
@@ -29,6 +31,7 @@ export function OnboardingModal() {
 
   const [name, setName] = useState(session?.user?.name || "");
   const [phoneNumber, setPhoneNumber] = useState("");
+  const [phoneNormalizedHint, setPhoneNormalizedHint] = useState(false);
   const [companyName, setCompanyName] = useState("");
   const [activeVenue, setActiveVenue] = useState("");
   const [city, setCity] = useState("");
@@ -117,7 +120,7 @@ export function OnboardingModal() {
 
   return (
     <div
-      className="fixed inset-0 z-[100] flex items-end sm:items-center justify-center bg-slate-950/90 backdrop-blur-md sm:p-4"
+      className="fixed inset-0 z-[100] flex items-end sm:items-center justify-center bg-black/75 backdrop-blur-md sm:p-4"
       role="dialog"
       aria-modal="true"
       aria-labelledby="onboarding-title"
@@ -128,12 +131,10 @@ export function OnboardingModal() {
         {/* Header */}
         <div className="px-5 sm:px-7 pt-6 pb-4 border-b border-slate-800/80 flex-shrink-0">
           <div className="flex items-center gap-3 mb-4">
-            <div className="w-10 h-10 rounded-xl bg-slate-800 border border-emerald-500/40 p-1.5 flex items-center justify-center flex-shrink-0">
-              <Image src="/logo.png" alt="Smarthive Pool" width={28} height={28} className="object-contain" />
-            </div>
+            <SnookaLogo size={40} className="flex-shrink-0 rounded-xl" />
             <div className="min-w-0">
               <p className="text-[11px] text-emerald-400 font-semibold tracking-wider uppercase">
-                Step 2 of 2
+                Step 2 of 2 · Snooka
               </p>
               <h2 id="onboarding-title" className="text-lg font-bold text-white tracking-tight">
                 Complete your venue profile
@@ -211,11 +212,20 @@ export function OnboardingModal() {
                     inputMode="tel"
                     placeholder="+234 801 234 5678"
                     value={phoneNumber}
-                    onChange={(e) => setPhoneNumber(e.target.value)}
+                    onChange={(e) => {
+                      const res = normalizePhoneNumber(e.target.value);
+                      setPhoneNumber(res.value);
+                      if (res.normalized) setPhoneNormalizedHint(true);
+                    }}
                     className={inputClass}
                   />
                   <Phone className="w-4 h-4 text-slate-500 absolute left-3 top-1/2 -translate-y-1/2" />
                 </div>
+                {phoneNormalizedHint && (
+                  <p className="text-[10px] text-emerald-400 mt-1">
+                    Normalized duplicate leading zero after country code.
+                  </p>
+                )}
               </div>
 
               <div>

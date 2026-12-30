@@ -4,7 +4,7 @@ import FreeCAD  # type: ignore[import-not-found]
 import Part  # type: ignore[import-not-found]
 import MeshPart  # type: ignore[import-not-found]
 
-OUT_DIR = "/Users/user/Documents/Projects/arduino/snookeropener/3D_Enclosure/Prototype"
+OUT_DIR = "/Users/user/Documents/Projects/arduino/snookeropener/3D_Enclosure/Prototype/stl"
 os.makedirs(OUT_DIR, exist_ok=True)
 
 

@@ -554,7 +554,7 @@ export default function AdminPage() {
         <div className="w-14 h-14 rounded-2xl bg-blue-500/10 border border-blue-500/30 flex items-center justify-center animate-pulse mb-4">
           <Shield className="w-7 h-7 text-blue-400" />
         </div>
-        <p className="text-sm font-semibold text-white tracking-wide">Smarthive Pool Systems</p>
+        <p className="text-sm font-semibold text-white tracking-wide">Snooka Admin Console</p>
         <p className="text-xs text-slate-500 mt-1 font-mono">Verifying administrative access control...</p>
       </div>
     );

@@ -3,9 +3,11 @@ import math
 import os
 from mathutils import Vector
 
-OUT_DIR = "/Users/user/Documents/Projects/arduino/snookeropener/3D_Enclosure/Prototype"
-BLEND_PATH = os.path.join(OUT_DIR, "snooker_mechanism_animation.blend")
+BASE_DIR = "/Users/user/Documents/Projects/arduino/snookeropener/3D_Enclosure/Prototype"
+OUT_DIR = os.path.join(BASE_DIR, "renders")
+BLEND_PATH = os.path.join(BASE_DIR, "blend", "snooker_mechanism_animation.blend")
 os.makedirs(OUT_DIR, exist_ok=True)
+os.makedirs(os.path.dirname(BLEND_PATH), exist_ok=True)
 
 # 1. Reset scene
 bpy.ops.wm.read_factory_settings(use_empty=True)

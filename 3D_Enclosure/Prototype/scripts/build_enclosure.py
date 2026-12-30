@@ -5,10 +5,14 @@ from mathutils import Vector, Euler
 import os
 import sys
 
-# Output Directory
-OUTPUT_DIR = os.path.dirname(os.path.abspath(__file__))
-os.makedirs(OUTPUT_DIR, exist_ok=True)
-LOGO_PATH = os.path.join(OUTPUT_DIR, "smarthivetech_logo.png")
+# Output Directories
+BASE_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+OUTPUT_DIR = os.path.join(BASE_DIR, "stl")
+RENDER_DIR = os.path.join(BASE_DIR, "renders")
+BLEND_DIR = os.path.join(BASE_DIR, "blend")
+for _d in (OUTPUT_DIR, RENDER_DIR, BLEND_DIR):
+    os.makedirs(_d, exist_ok=True)
+LOGO_PATH = os.path.join(BASE_DIR, "assets", "smarthivetech_logo.png")
 
 # -------------------------------------------------------------
 # Clean Scene
@@ -898,7 +902,7 @@ aim_empty.location = (5, 0, 26)
 # Float the clip-on switch cap outward along X and power bank upward along Z for exploded view
 cap_body.location.x += 16.0
 pbank_dummy.location.z += 38.0
-render_exploded_path = os.path.join(OUTPUT_DIR, "render_exploded_view.png")
+render_exploded_path = os.path.join(RENDER_DIR, "render_exploded_view.png")
 scene.render.filepath = render_exploded_path
 bpy.ops.render.render(write_still=True)
 print(f"Saved: {render_exploded_path}")
@@ -911,7 +915,7 @@ print("Rendering Outboard RFID Pod Detail View (Showing Top Type-C & Factory Cli
 cam_data.lens = 45.0
 cam_obj.location = (RFID_X + 70.0, RFID_Y + 72.0, 58.0)
 aim_empty.location = (RFID_X + 10.0, RFID_Y + 32.0, 12.0)
-render_rfid_path = os.path.join(OUTPUT_DIR, "render_rfid_enclosure_detail.png")
+render_rfid_path = os.path.join(RENDER_DIR, "render_rfid_enclosure_detail.png")
 scene.render.filepath = render_rfid_path
 bpy.ops.render.render(write_still=True)
 print(f"Saved: {render_rfid_path}")
@@ -923,7 +927,7 @@ rfid_face.location.z = POD_BASE_H
 cam_data.lens = 30.0
 cam_obj.location = (5, -290, 180)
 aim_empty.location = (5, 0, 22)
-render_closed_path = os.path.join(OUTPUT_DIR, "render_closed_view.png")
+render_closed_path = os.path.join(RENDER_DIR, "render_closed_view.png")
 scene.render.filepath = render_closed_path
 bpy.ops.render.render(write_still=True)
 print(f"Saved: {render_closed_path}")
@@ -935,7 +939,7 @@ rfid_face.hide_render = True
 cam_data.lens = 45.0
 cam_obj.location = (10, 0, 260)
 aim_empty.location = (10, 0, 15)
-render_interior_path = os.path.join(OUTPUT_DIR, "render_interior_layout.png")
+render_interior_path = os.path.join(RENDER_DIR, "render_interior_layout.png")
 scene.render.filepath = render_interior_path
 bpy.ops.render.render(write_still=True)
 print(f"Saved: {render_interior_path}")
@@ -964,23 +968,13 @@ def export_stl(obj, filename):
     print(f"Exported STL: {filename}")
     return filepath
 
-# Export primary files
+# Export active primary files (into stl/)
 stl_rfid_base  = export_stl(rfid_base,    "RFID_Pod_Base.stl")
 stl_rfid_face  = export_stl(rfid_face,    "RFID_Pod_Faceplate.stl")
-stl_ctrl_base  = export_stl(ctrl_base,    "Controller_Base.stl")
-stl_ctrl_lid   = export_stl(ctrl_lid,     "Controller_Lid.stl")
 stl_pb_cradle  = export_stl(pbank_cradle, "Power_Bank_Cradle.stl")
-stl_pb_wall    = export_stl(pbank_cradle, "Power_Bank_Wall_Mount.stl")
 stl_sw_cap     = export_stl(cap_body,     "Slide_Switch_Knob_Cap.stl")
 
-# Maintain backward-compatible aliases
-export_stl(cap_body,  "RFID_Switch_Knob_Cap.stl")
-export_stl(ctrl_base, "Enclosure_Base.stl")
-export_stl(ctrl_lid,  "Enclosure_Lid.stl")
-export_stl(rfid_base, "RFID_Enclosure_Base.stl")
-export_stl(rfid_face, "RFID_Enclosure_Faceplate.stl")
-
-blend_path = os.path.join(OUTPUT_DIR, "snooker_opener_enclosure.blend")
+blend_path = os.path.join(BLEND_DIR, "snooker_opener_enclosure.blend")
 bpy.ops.wm.save_as_mainfile(filepath=blend_path)
 print(f"Master Blender Scene Saved: {blend_path}")
 

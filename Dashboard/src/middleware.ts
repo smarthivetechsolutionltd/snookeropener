@@ -7,8 +7,8 @@ export const config = {
      * - auth (login, register)
      * - api/auth (NextAuth API, register API)
      * - api/snooker (Hardware device telemetry sync)
-     * - _next/static, _next/image, favicon.ico, logo.png (static assets)
+     * - _next/static, _next/image, favicon.ico, and static public images
      */
-    "/((?!auth|api/auth|api/snooker|_next/static|_next/image|favicon.ico|logo.png).*)",
+    "/((?!auth|api/auth|api/snooker|_next/static|_next/image|favicon.ico|logo.png|snooka-logo.png|.*\\.(?:png|jpg|jpeg|svg|webp|ico)$).*)",
   ],
 };

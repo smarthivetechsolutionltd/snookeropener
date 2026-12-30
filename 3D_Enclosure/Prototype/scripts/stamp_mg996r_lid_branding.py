@@ -3,9 +3,10 @@ import math
 import os
 import mathutils
 
-OUT_DIR = "/Users/user/Documents/Projects/arduino/snookeropener/3D_Enclosure/Prototype"
-LID_STL = os.path.join(OUT_DIR, "Controller_Box_MG996R_Pocket_Lid.stl")
-LOGO_PATH = os.path.join(OUT_DIR, "smarthivetech_logo.png")
+BASE_DIR = "/Users/user/Documents/Projects/arduino/snookeropener/3D_Enclosure/Prototype"
+LID_STL = os.path.join(BASE_DIR, "stl", "Controller_Box_MG996R_Pocket_Lid.stl")
+LOGO_PATH = os.path.join(BASE_DIR, "assets", "smarthivetech_logo.png")
+RENDER_DIR = os.path.join(BASE_DIR, "renders")
 
 bpy.ops.wm.read_factory_settings(use_empty=True)
 bpy.context.scene.unit_settings.system = 'METRIC'
@@ -111,7 +112,7 @@ for pts in [c_top, c_bot]:
 
 logo_obj = bpy.data.objects.new("MG996R_Lid_Logo", curve_data)
 bpy.context.collection.objects.link(logo_obj)
-logo_obj.location = (37.0, 52.0, 0.0)
+logo_obj.location = (39.0, 52.0, 0.0)
 logo_obj.rotation_euler = (0.0, math.pi, 0.0)
 bpy.context.view_layer.objects.active = logo_obj
 bpy.ops.object.select_all(action='DESELECT')
@@ -121,7 +122,7 @@ bpy.ops.object.transform_apply(location=False, rotation=True, scale=True)
 apply_bool(lid, logo_obj, 'DIFFERENCE')
 
 # 4. Create bold "SMARTHIVE POOL" text using Arial Bold (clean non-self-intersecting strokes, 0.85mm deep!)
-bpy.ops.object.text_add(location=(37.0, 36.5, 0.0))
+bpy.ops.object.text_add(location=(39.0, 36.5, 0.0))
 txt = bpy.context.active_object
 txt.name = "MG996R_Lid_Text"
 font_path = "/System/Library/Fonts/Supplemental/Arial Bold.ttf"
@@ -180,5 +181,5 @@ for loc, energy in [((100, -40, 120), 65000), ((-30, 80, 90), 30000)]:
     lo.location = loc
     scene.collection.objects.link(lo)
 
-scene.render.filepath = os.path.join(OUT_DIR, "render_mg996r_lid_branding.png")
+scene.render.filepath = os.path.join(RENDER_DIR, "render_mg996r_lid_branding.png")
 bpy.ops.render.render(write_still=True)

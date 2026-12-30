@@ -68,6 +68,7 @@ export interface IRfidWriteCmd {
   staffName: string;
   staffId: string;
   role: string;
+  assignedTables?: string[];
   armedAt?: Date | null;
 }
 
@@ -166,6 +167,7 @@ const TableDeviceSchema = new Schema<ITableDevice>(
       staffName: { type: String, default: "" },
       staffId: { type: String, default: "" },
       role: { type: String, default: "staff" },
+      assignedTables: { type: [String], default: ["*"] },
       armedAt: { type: Date, default: null },
     },
     otaCmd: {

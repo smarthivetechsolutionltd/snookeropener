@@ -314,6 +314,12 @@ export async function POST(req: NextRequest) {
         const finalStaffId =
           staffId || table.rfidWriteCmd?.staffId || "STF-01";
 
+        const pendingAssignedTables =
+          Array.isArray(table.rfidWriteCmd?.assignedTables) &&
+          table.rfidWriteCmd.assignedTables.length > 0
+            ? table.rfidWriteCmd.assignedTables
+            : ["*"];
+
         await AuthorizedCard.findOneAndUpdate(
           { cardUid },
           {
@@ -324,10 +330,10 @@ export async function POST(req: NextRequest) {
               staffId: finalStaffId,
               role: pendingRole,
               status: "active",
+              assignedTables: pendingAssignedTables,
               lastUsedDevice: deviceId,
             },
             $setOnInsert: {
-              assignedTables: ["*"],
               dailyLimit: 200,
               totalGamesUnlocked: 0,
               totalRevenueGenerated: 0,

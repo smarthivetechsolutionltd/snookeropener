@@ -108,7 +108,7 @@ export const authOptions: NextAuthOptions = {
       if (user) {
         token.id = user.id;
         token.role = (user as unknown as { role?: string }).role || "owner";
-        token.companyName = (user as unknown as { companyName?: string }).companyName || "Smarthive Lounge";
+        token.companyName = (user as unknown as { companyName?: string }).companyName || "Snooka Lounge";
         token.emailVerified = (user as unknown as { emailVerified?: boolean }).emailVerified ?? true;
         token.needsOnboarding = (user as unknown as { needsOnboarding?: boolean }).needsOnboarding ?? false;
       }

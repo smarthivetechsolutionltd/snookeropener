@@ -3,8 +3,12 @@ import "./globals.css";
 import { Providers } from "@/components/Providers";
 
 export const metadata: Metadata = {
-  title: "Smarthive Pool | Hardware-Enabled SaaS (H-SaaS) Platform",
-  description: "Enterprise Billiards Fleet & Automated Revenue Telematics Management System",
+  title: "Snooka | SnookaHub.com — Billiards Fleet & Revenue Console",
+  description: "Automated billiards table telemetry, staff RFID access, and shift cash reconciliation on SnookaHub.com",
+  icons: {
+    icon: "/snooka-logo.png",
+    apple: "/snooka-logo.png",
+  },
 };
 
 export default function RootLayout({

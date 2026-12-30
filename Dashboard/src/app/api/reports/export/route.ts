@@ -74,7 +74,7 @@ export async function GET(req: NextRequest) {
       return new NextResponse(csvContent, {
         headers: {
           "Content-Type": "text/csv; charset=utf-8",
-          "Content-Disposition": `attachment; filename="smarthive_pool_audit_report${zoneSlug}_${new Date().toISOString().slice(0, 10)}.csv"`,
+          "Content-Disposition": `attachment; filename="snooka_audit_report${zoneSlug}_${new Date().toISOString().slice(0, 10)}.csv"`,
         },
       });
     }

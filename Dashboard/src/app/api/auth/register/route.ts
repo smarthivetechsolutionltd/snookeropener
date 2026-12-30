@@ -33,7 +33,7 @@ export async function POST(req: NextRequest) {
       name: name.trim(),
       email: cleanEmail,
       password: hashedPassword,
-      companyName: companyName ? companyName.trim() : "Smarthive Arena",
+      companyName: companyName ? companyName.trim() : "Snooka Arena",
       phoneNumber: phoneNumber ? phoneNumber.trim() : "",
       emailVerified: true, // Auto-verified for instant onboarding with token saved
       emailVerificationToken: verificationToken,

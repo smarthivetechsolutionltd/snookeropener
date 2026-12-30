@@ -234,7 +234,7 @@ def main():
     # 5. RUN REAL-TIME PHYSICS SIMULATION (LOCK -> OPEN -> RELEASE -> CLOSE)
     # ------------------------------------------------------------
     # Save reusable CoppeliaSim scene (.ttt)
-    ttt_path = "/Users/user/Documents/Projects/arduino/snookeropener/3D_Enclosure/Prototype/snooker_mechanism.ttt"
+    ttt_path = "/Users/user/Documents/Projects/arduino/snookeropener/3D_Enclosure/Prototype/simulation/snooker_mechanism.ttt"
     sim.saveScene(ttt_path)
     print(f"Scene saved to {ttt_path}")
     print(f"4-Bar Linkage Length = {link_L:.2f} mm | Starting real-time physics simulation...")

@@ -1,7 +1,9 @@
 "use client";
 
 import React, { useEffect, useRef, useState } from "react";
+import { AnimatePresence, motion } from "framer-motion";
 import { Building, Check, ChevronDown, Layers, Settings2 } from "lucide-react";
+import { SPRING_SNAPPY, triggerHaptic } from "@/components/ui/MotionPrimitives";
 
 export interface ZoneSummary {
   name: string;
@@ -56,6 +58,7 @@ export function ZoneSwitcher({ zones, selected, onSelect, onManage, busy, classN
   const label = isAll ? "All Zones" : selected;
 
   const choose = (zone: string) => {
+    triggerHaptic(8);
     setOpen(false);
     if (zone !== selected) onSelect(zone);
   };
@@ -110,10 +113,13 @@ export function ZoneSwitcher({ zones, selected, onSelect, onManage, busy, classN
     <div ref={ref} className={`relative ${className}`}>
       <button
         type="button"
-        onClick={() => setOpen((o) => !o)}
+        onClick={() => {
+          triggerHaptic(6);
+          setOpen((o) => !o);
+        }}
         aria-haspopup="listbox"
         aria-expanded={open}
-        className="w-full flex items-center justify-between gap-2 px-2.5 py-2 rounded-lg bg-slate-900/90 border border-slate-800 hover:border-emerald-500/40 text-[11px] text-slate-300 transition-colors"
+        className="w-full min-h-[40px] flex items-center justify-between gap-2 px-3 py-2 rounded-xl bg-slate-900/90 border border-slate-800 hover:border-emerald-500/40 text-xs text-slate-300 transition-colors"
       >
         <span className="flex items-center gap-1.5 text-slate-400 flex-shrink-0">
           {isAll ? (
@@ -131,45 +137,53 @@ export function ZoneSwitcher({ zones, selected, onSelect, onManage, busy, classN
         </span>
       </button>
 
-      {open && (
-        <div
-          role="listbox"
-          className="absolute z-50 left-0 right-0 mt-1.5 p-1.5 rounded-xl bg-slate-900 border border-slate-700 shadow-2xl shadow-black/50 max-h-80 overflow-y-auto"
-        >
-          <Option
-            value={ALL_ZONES}
-            title="All Zones"
-            tables={totals.tableCount}
-            online={totals.onlineCount}
-            revenue={totals.todayRevenue}
-            icon={<Layers className="w-3.5 h-3.5" />}
-          />
-          {zones.length > 0 && <div className="my-1 border-t border-slate-800" />}
-          {zones.map((z) => (
-            <Option
-              key={z.name}
-              value={z.name}
-              title={z.name}
-              tables={z.tableCount}
-              online={z.onlineCount}
-              revenue={z.todayRevenue}
-              icon={<Building className="w-3.5 h-3.5" />}
-            />
-          ))}
-          <div className="my-1 border-t border-slate-800" />
-          <button
-            type="button"
-            onClick={() => {
-              setOpen(false);
-              onManage();
-            }}
-            className="w-full flex items-center gap-2 px-2.5 py-2 rounded-lg text-xs text-emerald-400 hover:bg-slate-800 font-medium"
+      <AnimatePresence>
+        {open && (
+          <motion.div
+            role="listbox"
+            initial={{ opacity: 0, scale: 0.96, y: -4 }}
+            animate={{ opacity: 1, scale: 1, y: 0 }}
+            exit={{ opacity: 0, scale: 0.96, y: -4 }}
+            transition={SPRING_SNAPPY}
+            style={{ transformOrigin: "top center" }}
+            className="absolute z-50 left-0 right-0 mt-1.5 p-1.5 rounded-xl bg-slate-900/95 backdrop-blur-xl border border-slate-700/90 shadow-2xl shadow-black/60 max-h-80 overflow-y-auto"
           >
-            <Settings2 className="w-3.5 h-3.5" />
-            <span>Manage zones</span>
-          </button>
-        </div>
-      )}
+            <Option
+              value={ALL_ZONES}
+              title="All Zones"
+              tables={totals.tableCount}
+              online={totals.onlineCount}
+              revenue={totals.todayRevenue}
+              icon={<Layers className="w-3.5 h-3.5" />}
+            />
+            {zones.length > 0 && <div className="my-1 border-t border-slate-800" />}
+            {zones.map((z) => (
+              <Option
+                key={z.name}
+                value={z.name}
+                title={z.name}
+                tables={z.tableCount}
+                online={z.onlineCount}
+                revenue={z.todayRevenue}
+                icon={<Building className="w-3.5 h-3.5" />}
+              />
+            ))}
+            <div className="my-1 border-t border-slate-800" />
+            <button
+              type="button"
+              onClick={() => {
+                triggerHaptic(8);
+                setOpen(false);
+                onManage();
+              }}
+              className="w-full min-h-[40px] flex items-center gap-2 px-2.5 py-2 rounded-lg text-xs text-emerald-400 hover:bg-slate-800 font-medium"
+            >
+              <Settings2 className="w-3.5 h-3.5" />
+              <span>Manage zones</span>
+            </button>
+          </motion.div>
+        )}
+      </AnimatePresence>
     </div>
   );
 }

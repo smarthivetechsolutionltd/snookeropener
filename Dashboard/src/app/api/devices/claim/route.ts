@@ -70,7 +70,7 @@ export async function POST(req: NextRequest) {
         location: targetZone,
         pricePerGame: Number(pricePerGame) || 500,
         currency: "NGN",
-        firmwareVersion: "Smarthive Pool V1.0",
+        firmwareVersion: "Snooka V1.0",
         lastHeartbeat: null,
         rssi: 0,
         localIp: "0.0.0.0",
@@ -88,7 +88,7 @@ export async function POST(req: NextRequest) {
     // Check if device is already claimed
     if (device.isClaimed && device.ownerId && device.ownerId !== ownerId) {
       return NextResponse.json(
-        { ok: false, error: "This device has already been claimed by another account. Contact Smarthivetech support if you are the legitimate owner." },
+        { ok: false, error: "This device has already been claimed by another account. Contact SnookaHub support (snookahub.com) if you are the legitimate owner." },
         { status: 403 }
       );
     }

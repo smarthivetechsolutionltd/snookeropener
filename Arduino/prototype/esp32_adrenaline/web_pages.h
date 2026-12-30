@@ -1154,6 +1154,51 @@ const char PROGMEM PAGE_DASHBOARD[] = R"rawliteral(
         <div class="data-row"><span class="data-label">Chip ID</span><span class="data-val" id="sys-chip">--</span></div>
       </div>
 
+      <!-- Cellular Failover (SIM800L) -->
+      <div class="card" id="card-sim800l">
+        <div class="card-title">
+          <svg class="icon" viewBox="0 0 24 24"><path d="M2 20h.01"></path><path d="M7 20v-4"></path><path d="M12 20v-8"></path><path d="M17 20V8"></path><path d="M22 4v16"></path></svg>
+          <span>Cellular Failover (SIM800L)</span>
+        </div>
+        <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:10px;flex-wrap:wrap;">
+          <label style="display:inline-flex;align-items:center;gap:8px;font-size:0.84rem;font-weight:600;color:var(--text-main);cursor:pointer;">
+            <input type="checkbox" id="sim-enabled" style="width:16px;height:16px;accent-color:var(--green);">
+            <span>Enable Auto-Failover when Wi-Fi drops</span>
+          </label>
+          <span id="sim-status-badge" class="badge badge-idle">DISABLED</span>
+        </div>
+        <p class="hint" style="margin-bottom:10px;">Switches to SIM800L 2G GPRS automatically when Wi-Fi disconnects or fails 2 cloud syncs. Power red SIM800L at 4.0V (never 5V).</p>
+        <div class="form-group" style="margin-bottom:10px;">
+          <label for="sim-carrier-preset" style="font-size:0.78rem;color:var(--text-sub);display:block;margin-bottom:4px;">SIM Carrier Preset (Nigeria)</label>
+          <select id="sim-carrier-preset" onchange="applySimPreset()" style="width:100%;padding:8px 10px;border-radius:var(--radius-sm);border:1px solid var(--card-border);background:var(--bg-input);color:var(--text-main);font-size:0.86rem;">
+            <option value="web.gprs.mtnnigeria.net">MTN Nigeria (web.gprs.mtnnigeria.net)</option>
+            <option value="internet.ng.airtel.com">Airtel Nigeria (internet.ng.airtel.com)</option>
+            <option value="gloflat">Glo Nigeria (gloflat)</option>
+            <option value="9mobile">9mobile Nigeria (9mobile)</option>
+            <option value="">Custom APN...</option>
+          </select>
+        </div>
+        <div class="form-group" style="margin-bottom:10px;">
+          <label for="sim-apn" style="font-size:0.78rem;color:var(--text-sub);display:block;margin-bottom:4px;">GPRS APN</label>
+          <input type="text" id="sim-apn" placeholder="web.gprs.mtnnigeria.net" maxlength="47" style="width:100%;padding:8px 10px;border-radius:var(--radius-sm);border:1px solid var(--card-border);background:var(--bg-input);color:var(--text-main);font-size:0.86rem;">
+        </div>
+        <div class="form-group" style="margin-bottom:10px;">
+          <label for="sim-relay-url" style="font-size:0.78rem;color:var(--text-sub);display:block;margin-bottom:4px;">SIM800L Relay URL (HTTP &rarr; HTTPS Worker)</label>
+          <input type="text" id="sim-relay-url" placeholder="http://snooker-relay.yourname.workers.dev/api/snooker/sync" maxlength="127" style="width:100%;padding:8px 10px;border-radius:var(--radius-sm);border:1px solid var(--card-border);background:var(--bg-input);color:var(--text-main);font-size:0.84rem;">
+        </div>
+        <div id="sim-feedback" style="display:none;padding:9px 12px;border-radius:var(--radius-md);margin-bottom:10px;font-size:0.82rem;"></div>
+        <div class="btn-grid">
+          <button type="button" class="btn btn-primary" onclick="saveSimConfig()">
+            <svg class="icon" viewBox="0 0 24 24"><path d="M19 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h11l5 5v11a2 2 0 0 1-2 2z"></path><polyline points="17 21 17 13 7 13 7 21"></polyline><polyline points="7 3 7 8 15 8"></polyline></svg>
+            <span>Save SIM Config</span>
+          </button>
+          <button type="button" class="btn btn-secondary" onclick="testSimModem()">
+            <svg class="icon" viewBox="0 0 24 24"><polyline points="22 12 18 12 15 21 9 3 6 12 2 12"></polyline></svg>
+            <span>Test Signal &amp; Sync</span>
+          </button>
+        </div>
+      </div>
+
       <!-- RGB LED Status Indicator Guide -->
       <div class="card" id="card-rgb-guide">
         <div class="card-title">
@@ -1836,6 +1881,68 @@ const char PROGMEM PAGE_DASHBOARD[] = R"rawliteral(
       });
     }
 
+    let simConfigLoaded = false;
+
+    function applySimPreset() {
+      const sel = document.getElementById("sim-carrier-preset");
+      const apn = document.getElementById("sim-apn");
+      if (sel && apn && sel.value) apn.value = sel.value;
+    }
+
+    function saveSimConfig() {
+      const en = document.getElementById("sim-enabled").checked ? "1" : "0";
+      const apn = (document.getElementById("sim-apn").value || "").trim();
+      const relay = (document.getElementById("sim-relay-url").value || "").trim();
+      const fb = document.getElementById("sim-feedback");
+      fb.style.display = "block";
+      fb.style.background = "rgba(88, 166, 255, 0.12)";
+      fb.style.color = "#58a6ff";
+      fb.style.border = "1px solid rgba(88, 166, 255, 0.3)";
+      fb.textContent = "Saving SIM800L settings...";
+      fetch("/api/sim/config?enabled=" + en + "&apn=" + encodeURIComponent(apn) + "&relay_url=" + encodeURIComponent(relay), { method: "POST" })
+        .then(r => r.json())
+        .then(res => {
+          fb.style.background = "rgba(16, 185, 129, 0.15)";
+          fb.style.color = "#10b981";
+          fb.style.border = "1px solid rgba(16, 185, 129, 0.3)";
+          fb.textContent = "Saved! SIM800L Failover: " + (res.sim_enabled ? "ENABLED" : "DISABLED") + " (APN: " + res.sim_apn + ")";
+        })
+        .catch(err => {
+          fb.style.background = "rgba(248, 81, 73, 0.15)";
+          fb.style.color = "#f85149";
+          fb.textContent = "Error saving SIM config: " + err.message;
+        });
+    }
+
+    function testSimModem() {
+      const fb = document.getElementById("sim-feedback");
+      fb.style.display = "block";
+      fb.style.background = "rgba(88, 166, 255, 0.12)";
+      fb.style.color = "#58a6ff";
+      fb.style.border = "1px solid rgba(88, 166, 255, 0.3)";
+      fb.textContent = "Probing SIM800L modem & GPRS signal (up to 15s)...";
+      fetch("/api/sim/test?sync=1", { method: "POST" })
+        .then(r => r.json())
+        .then(res => {
+          if (res.sim_ready) {
+            fb.style.background = "rgba(16, 185, 129, 0.15)";
+            fb.style.color = "#10b981";
+            fb.style.border = "1px solid rgba(16, 185, 129, 0.3)";
+            fb.textContent = "SIM800L OK | CSQ Signal: " + res.sim_csq + "/31" + (res.http_code ? (" | Cloud Relay HTTP " + res.http_code) : "");
+          } else {
+            fb.style.background = "rgba(248, 81, 73, 0.15)";
+            fb.style.color = "#f85149";
+            fb.style.border = "1px solid rgba(248, 81, 73, 0.3)";
+            fb.textContent = "SIM800L not responding on UART. Check 4.0V power, GND, and TX/RX wiring.";
+          }
+        })
+        .catch(err => {
+          fb.style.background = "rgba(248, 81, 73, 0.15)";
+          fb.style.color = "#f85149";
+          fb.textContent = "SIM test error: " + err.message;
+        });
+    }
+
     let stressStartBootCount = null;
     let stressWasActive = false;
 
@@ -2100,6 +2207,23 @@ const char PROGMEM PAGE_DASHBOARD[] = R"rawliteral(
             ledDot.style.background = c;
             ledDot.style.boxShadow = "0 0 10px " + c;
             ledLbl.textContent = txt;
+          }
+          if (typeof data.sim_enabled === "boolean") {
+            const sbSim = document.getElementById("sim-status-badge");
+            if (sbSim) {
+              if (!data.sim_enabled) { sbSim.className = "badge badge-idle"; sbSim.textContent = "DISABLED"; }
+              else if (data.cloud_transport === "SIM800L") { sbSim.className = "badge badge-warn"; sbSim.textContent = "ACTIVE GSM (CSQ " + (data.sim_csq || 0) + ")"; }
+              else { sbSim.className = "badge badge-online"; sbSim.textContent = "STANDBY (WIFI)"; }
+            }
+            if (!simConfigLoaded) {
+              const enEl = document.getElementById("sim-enabled");
+              const apnEl = document.getElementById("sim-apn");
+              const relEl = document.getElementById("sim-relay-url");
+              if (enEl) enEl.checked = data.sim_enabled;
+              if (apnEl && data.sim_apn) apnEl.value = data.sim_apn;
+              if (relEl && typeof data.sim_relay_url === "string") relEl.value = data.sim_relay_url;
+              simConfigLoaded = true;
+            }
           }
           if (typeof data.servo_start_angle === "number" && typeof data.servo_end_angle === "number") {
             const sumEl = document.getElementById("servo-saved-summary");

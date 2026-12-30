@@ -1,10 +1,10 @@
 "use client";
 
-import React, { useState, useEffect, useRef, useTransition } from "react";
-import Image from "next/image";
+import React, { useState, useEffect, useTransition } from "react";
 import Link from "next/link";
 import { useRouter, usePathname } from "next/navigation";
 import { useSession, signOut } from "next-auth/react";
+import { AnimatePresence, motion } from "framer-motion";
 import {
   LayoutDashboard,
   Server,
@@ -42,7 +42,6 @@ import {
   Download,
   Search,
   Filter,
-  Sparkles,
   KeyRound,
   Check,
   Calendar,
@@ -56,8 +55,17 @@ import {
   Upload,
 } from "lucide-react";
 import { OnboardingModal } from "@/components/OnboardingModal";
-import { ZoneSwitcher, ALL_ZONES, type ZoneSummary } from "@/components/ZoneSwitcher";
+import { ZoneSwitcher, ALL_ZONES } from "@/components/ZoneSwitcher";
 import { SettingsPanel } from "@/components/SettingsPanel";
+import { SnookaLogo } from "@/components/SnookaLogo";
+import { useDashboardData } from "@/components/DashboardDataContext";
+import {
+  FloatingMobileDock,
+  HoldToConfirmButton,
+  SkeletonHandoff,
+  SPRING_SNAPPY,
+  triggerHaptic,
+} from "@/components/ui/MotionPrimitives";
 
 interface TableData {
   _id?: string;
@@ -216,24 +224,26 @@ export default function DashboardPage() {
   };
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
 
-  // Zone (venue) scoping: null until the server tells us the saved zone
-  const [zones, setZones] = useState<ZoneSummary[]>([]);
-  const [zone, setZone] = useState<string>(ALL_ZONES);
-  const [zoneSwitching, setZoneSwitching] = useState(false);
-  const zoneRef = useRef<string | null>(null);
+  // Persistent dashboard data shared across routes so nav counts never reset on tab click
+  const {
+    zones,
+    zone,
+    zoneSwitching,
+    lastSyncTime,
+    loading,
+    errorMsg,
+    summary,
+    tables,
+    cards,
+    events,
+    chart,
+    reconciliations,
+    fetchDashboardData,
+    handleSelectZone,
+    handleZonesChanged,
+  } = useDashboardData();
 
-  const [lastSyncTime, setLastSyncTime] = useState<string>("Just now");
-
-  const [loading, setLoading] = useState(true);
-  const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [isPending, startTransition] = useTransition();
-
-  const [summary, setSummary] = useState<SummaryData | null>(null);
-  const [tables, setTables] = useState<TableData[]>([]);
-  const [cards, setCards] = useState<CardData[]>([]);
-  const [events, setEvents] = useState<EventData[]>([]);
-  const [chart, setChart] = useState<ChartItem[]>([]);
-  const [reconciliations, setReconciliations] = useState<ReconciliationData[]>([]);
 
   // Action feedback banner
   const [actionNotification, setActionNotification] = useState<{
@@ -355,16 +365,45 @@ export default function DashboardPage() {
   const [armTargetDevice, setArmTargetDevice] = useState("");
   const [armStaffName, setArmStaffName] = useState("");
   const [armStaffId, setArmStaffId] = useState("");
+  const [armStaffIdMode, setArmStaffIdMode] = useState<"auto" | "manual">("auto");
+  const [armAccessMode, setArmAccessMode] = useState<"all" | "selected">("all");
+  const [armSelectedTables, setArmSelectedTables] = useState<string[]>([]);
   const [armRole, setArmRole] = useState("staff");
   const [armStatusMsg, setArmStatusMsg] = useState("");
 
-  // New Card Modal State
-  const [cardModalOpen, setCardModalOpen] = useState(false);
-  const [newCardUid, setNewCardUid] = useState("");
-  const [newCardStaffName, setNewCardStaffName] = useState("");
-  const [newCardStaffId, setNewCardStaffId] = useState("");
-  const [newCardRole, setNewCardRole] = useState("staff");
-  const [newCardLimit, setNewCardLimit] = useState(200);
+  // Edit Existing Card Table Access Modal State
+  const [editAccessCard, setEditAccessCard] = useState<CardData | null>(null);
+  const [editAccessMode, setEditAccessMode] = useState<"all" | "selected">("all");
+  const [editAccessTables, setEditAccessTables] = useState<string[]>([]);
+  const [editAccessBusy, setEditAccessBusy] = useState(false);
+
+  const getNextAutoStaffId = () => {
+    let maxNum = 0;
+    for (const c of cards) {
+      const m = c.staffId?.match(/(\d+)$/);
+      if (m) maxNum = Math.max(maxNum, parseInt(m[1], 10));
+    }
+    return `STF-${String(maxNum + 1).padStart(3, "0")}`;
+  };
+
+  const openArmModal = (presetDeviceId?: string) => {
+    if (presetDeviceId) setArmTargetDevice(presetDeviceId);
+    setArmStaffIdMode("auto");
+    setArmStaffId(getNextAutoStaffId());
+    setArmAccessMode("all");
+    setArmSelectedTables([]);
+    setArmStatusMsg("");
+    setArmModalOpen(true);
+  };
+
+  const formatAssignedTables = (assigned?: string[]) => {
+    if (!assigned || assigned.length === 0 || assigned.includes("*") || assigned.includes("ALL")) {
+      return "All Tables";
+    }
+    const names = assigned.map((id) => tables.find((t) => t.deviceId === id)?.name || id);
+    if (names.length <= 2) return names.join(", ");
+    return `${names.slice(0, 2).join(", ")} +${names.length - 2}`;
+  };
 
   // New Table Modal State
   const [tableModalOpen, setTableModalOpen] = useState(false);
@@ -398,113 +437,32 @@ export default function DashboardPage() {
     }, 4000);
   };
 
-  const fetchDashboardData = async () => {
-    const requestedZone = zoneRef.current;
-    let stale = false;
-    try {
-      // First load omits the zone so the server applies the user's last selected zone
-      const url =
-        requestedZone === null
-          ? "/api/dashboard"
-          : `/api/dashboard?zone=${encodeURIComponent(requestedZone)}`;
-      const res = await fetch(url, { cache: "no-store" });
-      const data = await res.json();
-      // Ignore stale responses for a zone the user has since switched away from
-      if (requestedZone !== null && zoneRef.current !== requestedZone) {
-        stale = true;
-        return;
-      }
-      if (data.ok) {
-        if (data.zone) {
-          zoneRef.current = data.zone;
-          setZone(data.zone);
-        }
-        setSummary(data.summary);
-        setTables(data.tables || []);
-        setCards(data.cards || []);
-        setEvents(data.recentEvents || []);
-        setChart(data.dailyChart || []);
-        setReconciliations(data.reconciliations || []);
-        setLastSyncTime(
-          new Date().toLocaleTimeString([], {
-            hour: "2-digit",
-            minute: "2-digit",
-          })
-        );
-        setErrorMsg(null);
-      } else {
-        setErrorMsg(data.error || "Failed to load telemetry data");
-      }
-    } catch (err: unknown) {
-      const message = err instanceof Error ? err.message : "Network error";
-      setErrorMsg(message);
-    } finally {
-      if (!stale) {
-        setLoading(false);
-        setZoneSwitching(false);
-      }
-    }
-  };
-
-  const fetchZones = async () => {
-    try {
-      const res = await fetch("/api/zones", { cache: "no-store" });
-      const data = await res.json();
-      if (data.ok) setZones(data.zones || []);
-    } catch {
-      // Zone stats are non-critical; keep the last known list
-    }
-  };
-
-  const handleSelectZone = (nextZone: string) => {
-    zoneRef.current = nextZone;
-    setZone(nextZone);
-    setZoneSwitching(true);
-    fetchDashboardData();
-    // Persist the selection so it survives reloads/devices
-    fetch("/api/zones", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ action: "select", name: nextZone }),
-    }).catch(() => {});
-  };
-
   const handleViewZoneReport = (zoneName: string) => {
     handleSelectZone(zoneName);
     changeTab("overview");
     setMobileMenuOpen(false);
   };
 
-  const handleZonesChanged = (next: ZoneSummary[]) => {
-    setZones(next);
-    // If the zone being viewed was renamed/deleted, fall back to all zones
-    const current = zoneRef.current;
-    if (current && current !== ALL_ZONES && !next.some((z) => z.name === current)) {
-      handleSelectZone(ALL_ZONES);
-    } else {
-      fetchDashboardData();
-    }
-  };
-
   // Default zone for new table pairing: the zone being viewed, else the first zone
   const defaultTableZone = zone !== ALL_ZONES ? zone : zones[0]?.name || "Main Floor";
   const zoneLabel = zone === ALL_ZONES ? "All Zones" : zone;
 
-  useEffect(() => {
-    fetchDashboardData();
-    fetchZones();
-    const interval = setInterval(fetchDashboardData, 8000);
-    const zoneInterval = setInterval(fetchZones, 30000);
-    return () => {
-      clearInterval(interval);
-      clearInterval(zoneInterval);
-    };
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, []);
-
   const handleArmWriter = async (e: React.FormEvent) => {
     e.preventDefault();
-    setArmStatusMsg("Transmitting arming command to table node...");
+    const resolvedStaffId = armStaffIdMode === "auto" ? (armStaffId || getNextAutoStaffId()) : armStaffId.trim();
+    const assignedTables =
+      armAccessMode === "all"
+        ? ["*"]
+        : armSelectedTables.length > 0
+        ? armSelectedTables
+        : ["*"];
+
+    if (armAccessMode === "selected" && armSelectedTables.length === 0) {
+      setArmStatusMsg("Error: Select at least one table, or choose All Tables.");
+      return;
+    }
+
+    setArmStatusMsg("Sending command to table reader...");
     try {
       const res = await fetch("/api/dashboard", {
         method: "POST",
@@ -513,8 +471,9 @@ export default function DashboardPage() {
           action: "arm_card_writer",
           deviceId: armTargetDevice,
           staffName: armStaffName,
-          staffId: armStaffId,
+          staffId: resolvedStaffId,
           role: armRole,
+          assignedTables,
         }),
       });
       const data = await res.json();
@@ -533,6 +492,38 @@ export default function DashboardPage() {
     } catch (err: unknown) {
       const message = err instanceof Error ? err.message : "Failed";
       setArmStatusMsg(`Failed: ${message}`);
+    }
+  };
+
+  const handleSaveCardTableAccess = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!editAccessCard) return;
+    if (editAccessMode === "selected" && editAccessTables.length === 0) {
+      showNotification("Select at least one table or choose All Tables.", "error");
+      return;
+    }
+    setEditAccessBusy(true);
+    try {
+      const assignedTables = editAccessMode === "all" ? ["*"] : editAccessTables;
+      const res = await fetch("/api/dashboard", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          action: "update_card_tables",
+          cardUid: editAccessCard.cardUid,
+          assignedTables,
+        }),
+      });
+      const data = await res.json();
+      if (data.ok) {
+        showNotification(`Updated table access for ${editAccessCard.staffName}.`);
+        setEditAccessCard(null);
+        fetchDashboardData();
+      } else {
+        showNotification(data.error || "Failed to update table access.", "error");
+      }
+    } finally {
+      setEditAccessBusy(false);
     }
   };
 
@@ -566,38 +557,15 @@ export default function DashboardPage() {
   };
 
   const handleDeleteCard = async (cardUid: string) => {
-    if (confirm(`Remove RFID card ${cardUid}?`)) {
-      await fetch("/api/dashboard", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          action: "delete_card",
-          cardUid,
-        }),
-      });
-      fetchDashboardData();
-    }
-  };
-
-  const handleAddManualCard = async (e: React.FormEvent) => {
-    e.preventDefault();
     await fetch("/api/dashboard", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({
-        action: "upsert_card",
-        cardUid: newCardUid,
-        staffName: newCardStaffName,
-        staffId: newCardStaffId,
-        role: newCardRole,
-        dailyLimit: newCardLimit,
-        status: "active",
+        action: "delete_card",
+        cardUid,
       }),
     });
-    setCardModalOpen(false);
-    setNewCardUid("");
-    setNewCardStaffName("");
-    setNewCardStaffId("");
+    showNotification(`Removed RFID card ${cardUid}.`);
     fetchDashboardData();
   };
 
@@ -623,14 +591,6 @@ export default function DashboardPage() {
   };
 
   const handleDeleteTable = async (deviceId: string, tableName: string) => {
-    if (
-      !confirm(
-        `Are you sure you want to delete "${tableName}" (${deviceId})?\n\nThis will unpair the device and remove it from your venue dashboard.`
-      )
-    ) {
-      return;
-    }
-
     try {
       const res = await fetch("/api/dashboard", {
         method: "POST",
@@ -645,10 +605,10 @@ export default function DashboardPage() {
         showNotification(data.message || `Table "${tableName}" removed successfully.`);
         fetchDashboardData();
       } else {
-        alert(data.error || "Failed to remove table.");
+        showNotification(data.error || "Failed to remove table.", "error");
       }
     } catch {
-      alert("Network error while removing table.");
+      showNotification("Network error while removing table.", "error");
     }
   };
 
@@ -896,14 +856,12 @@ export default function DashboardPage() {
 
   if (status === "loading") {
     return (
-      <div className="min-h-screen bg-slate-950 flex flex-col items-center justify-center p-4">
-        <div className="relative mb-6">
-          <div className="w-16 h-16 rounded-2xl bg-emerald-500/10 border border-emerald-500/30 flex items-center justify-center animate-pulse shadow-lg shadow-emerald-950/40">
-            <Radio className="w-8 h-8 text-emerald-400 animate-spin" style={{ animationDuration: "3s" }} />
-          </div>
+      <div className="min-h-screen bg-[#070b13] flex flex-col items-center justify-center p-4">
+        <div className="relative mb-5">
+          <SnookaLogo size={56} className="animate-pulse shadow-xl shadow-emerald-950/60 rounded-2xl" />
         </div>
-        <p className="text-sm font-semibold text-white tracking-wide">Smarthive Pool Systems</p>
-        <p className="text-xs text-slate-500 mt-1 font-mono">Verifying secure credentials...</p>
+        <p className="text-sm font-bold text-white tracking-tight">Snooka</p>
+        <p className="text-xs text-slate-500 mt-1 font-mono">snookahub.com · Connecting console...</p>
       </div>
     );
   }
@@ -924,22 +882,14 @@ export default function DashboardPage() {
         {/* Brand & Venue Header */}
         <div className="flex-shrink-0 p-3 rounded-2xl bg-slate-900 border border-slate-800 mb-5 space-y-3">
           <div className="flex items-center gap-3">
-            <div className="relative w-10 h-10 flex-shrink-0 bg-slate-800 rounded-xl overflow-hidden p-1.5 border border-slate-700/80 shadow-sm">
-              <Image
-                src="/logo.png"
-                alt="Smarthive Pool"
-                width={32}
-                height={32}
-                className="object-contain"
-              />
-            </div>
+            <SnookaLogo size={40} className="flex-shrink-0 rounded-xl shadow-sm" />
             <div className="min-w-0 flex-1">
               <div className="font-bold text-sm tracking-tight text-white truncate">
-                {session?.user?.companyName || "SmartHive Pool"}
+                {session?.user?.companyName || "Snooka"}
               </div>
-              <div className="flex items-center gap-1.5 text-xs text-slate-400">
-                <span className="w-2 h-2 rounded-full bg-emerald-400" />
-                <span>Club Manager</span>
+              <div className="flex items-center gap-1.5 text-[11px] text-emerald-400 font-medium">
+                <span className="w-1.5 h-1.5 rounded-full bg-emerald-400" />
+                <span className="truncate">snookahub.com</span>
               </div>
             </div>
           </div>
@@ -953,94 +903,88 @@ export default function DashboardPage() {
           />
         </div>
 
-        {/* Navigation */}
+        {/* Navigation with Spring-Gliding Pill */}
         <nav className="flex-1 min-h-0 overflow-y-auto space-y-1 text-xs font-medium -mx-1 px-1">
-          <button
-            onClick={() => changeTab("overview")}
-            className={`w-full flex items-center justify-between px-3 py-2.5 rounded-xl transition-all ${
-              activeTab === "overview"
-                ? "bg-emerald-600 text-white font-semibold shadow-sm"
-                : "text-slate-400 hover:text-white hover:bg-slate-800/60"
-            }`}
-          >
-            <div className="flex items-center gap-2.5">
-              <LayoutDashboard className="w-4 h-4" />
-              <span>Overview</span>
-            </div>
-            {summary && summary.onlineTablesCount > 0 && (
-              <span className="w-2 h-2 rounded-full bg-emerald-400" />
-            )}
-          </button>
-
-          <button
-            onClick={() => changeTab("tables")}
-            className={`w-full flex items-center justify-between px-3 py-2.5 rounded-xl transition-all ${
-              activeTab === "tables"
-                ? "bg-emerald-600 text-white font-semibold shadow-sm"
-                : "text-slate-400 hover:text-white hover:bg-slate-800/60"
-            }`}
-          >
-            <div className="flex items-center gap-2.5">
-              <Server className="w-4 h-4" />
-              <span>Tables</span>
-            </div>
-            <span className="text-[11px] px-2 py-0.5 rounded-full bg-slate-800 text-slate-300 font-mono font-medium">
-              {tables.length}
-            </span>
-          </button>
-
-          <button
-            onClick={() => changeTab("cards")}
-            className={`w-full flex items-center justify-between px-3 py-2.5 rounded-xl transition-all ${
-              activeTab === "cards"
-                ? "bg-emerald-600 text-white font-semibold shadow-sm"
-                : "text-slate-400 hover:text-white hover:bg-slate-800/60"
-            }`}
-          >
-            <div className="flex items-center gap-2.5">
-              <CreditCard className="w-4 h-4" />
-              <span>Staff Cards</span>
-            </div>
-            <span className="text-[11px] px-2 py-0.5 rounded-full bg-slate-800 text-slate-300 font-mono font-medium">
-              {cards.length}
-            </span>
-          </button>
-
-          <button
-            onClick={() => changeTab("financials")}
-            className={`w-full flex items-center justify-between px-3 py-2.5 rounded-xl transition-all ${
-              activeTab === "financials"
-                ? "bg-emerald-600 text-white font-semibold shadow-sm"
-                : "text-slate-400 hover:text-white hover:bg-slate-800/60"
-            }`}
-          >
-            <div className="flex items-center gap-2.5">
-              <Receipt className="w-4 h-4" />
-              <span>Reconcile</span>
-            </div>
-            {summary && summary.securityAlertsToday > 0 && (
-              <span className="text-[10px] px-1.5 py-0.5 rounded bg-rose-500/20 text-rose-300 font-mono font-semibold">
-                {summary.securityAlertsToday}
-              </span>
-            )}
-          </button>
-
-          <button
-            onClick={() => changeTab("settings")}
-            className={`w-full flex items-center justify-between px-3 py-2.5 rounded-xl transition-all ${
-              activeTab === "settings"
-                ? "bg-emerald-600 text-white font-semibold shadow-sm"
-                : "text-slate-400 hover:text-white hover:bg-slate-800/60"
-            }`}
-          >
-            <div className="flex items-center gap-2.5">
-              <Settings className="w-4 h-4" />
-              <span>Settings</span>
-            </div>
-            <span className="text-[11px] px-2 py-0.5 rounded-full bg-slate-800 text-slate-400 font-mono">
-              {zones.length}
-            </span>
-          </button>
+          {[
+            {
+              id: "overview" as DashboardTab,
+              label: "Overview",
+              icon: <LayoutDashboard className="w-4 h-4" />,
+              trailing:
+                summary && summary.onlineTablesCount > 0 ? (
+                  <span className="w-2 h-2 rounded-full bg-emerald-400" />
+                ) : null,
+            },
+            {
+              id: "tables" as DashboardTab,
+              label: "Tables",
+              icon: <Server className="w-4 h-4" />,
+              trailing: (
+                <span className="text-[11px] px-2 py-0.5 rounded-full bg-slate-800/90 text-slate-300 font-mono font-medium">
+                  {tables.length}
+                </span>
+              ),
+            },
+            {
+              id: "cards" as DashboardTab,
+              label: "Staff Cards",
+              icon: <CreditCard className="w-4 h-4" />,
+              trailing: (
+                <span className="text-[11px] px-2 py-0.5 rounded-full bg-slate-800/90 text-slate-300 font-mono font-medium">
+                  {cards.length}
+                </span>
+              ),
+            },
+            {
+              id: "financials" as DashboardTab,
+              label: "Reconcile",
+              icon: <Receipt className="w-4 h-4" />,
+              trailing:
+                summary && summary.securityAlertsToday > 0 ? (
+                  <span className="text-[10px] px-1.5 py-0.5 rounded bg-rose-500/20 text-rose-300 font-mono font-semibold">
+                    {summary.securityAlertsToday}
+                  </span>
+                ) : null,
+            },
+            {
+              id: "settings" as DashboardTab,
+              label: "Settings",
+              icon: <Settings className="w-4 h-4" />,
+              trailing: (
+                <span className="text-[11px] px-2 py-0.5 rounded-full bg-slate-800/90 text-slate-400 font-mono">
+                  {zones.length}
+                </span>
+              ),
+            },
+          ].map((navItem) => {
+            const isActive = activeTab === navItem.id;
+            return (
+              <button
+                key={navItem.id}
+                type="button"
+                onClick={() => {
+                  triggerHaptic(8);
+                  changeTab(navItem.id);
+                }}
+                className={`relative w-full min-h-[42px] flex items-center justify-between px-3 py-2.5 rounded-xl transition-colors ${
+                  isActive ? "text-white font-semibold" : "text-slate-400 hover:text-white hover:bg-slate-800/50"
+                }`}
+              >
+                {isActive && (
+                  <motion.span
+                    layoutId="snooka-desktop-nav-pill"
+                    transition={SPRING_SNAPPY}
+                    className="absolute inset-0 rounded-xl bg-emerald-600 shadow-md shadow-emerald-950/50"
+                  />
+                )}
+                <div className="relative z-10 flex items-center gap-2.5">
+                  {navItem.icon}
+                  <span>{navItem.label}</span>
+                </div>
+                <div className="relative z-10">{navItem.trailing}</div>
+              </button>
+            );
+          })}
 
           {/* Admin Console Switcher (Visible ONLY to Admin accounts) */}
           {isAdmin && (
@@ -1125,30 +1069,33 @@ export default function DashboardPage() {
 
             {/* Mobile Logo Branding */}
             <div className="flex items-center gap-2 lg:hidden">
-              <div className="w-8 h-8 rounded-xl bg-slate-800 border border-emerald-500/40 p-1 flex items-center justify-center">
-                <Image src="/logo.png" alt="Logo" width={24} height={24} />
-              </div>
-              <span className="font-extrabold text-xs tracking-wider text-white">
-                SMARTHIVE
-              </span>
-            </div>
-
-            {/* Desktop Venue & Zone Scope */}
-            <div className="hidden sm:flex items-center gap-2.5 text-xs">
-              <div className="flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-slate-800/80 border border-slate-700/80 text-slate-200 font-medium">
-                <Building className="w-3.5 h-3.5 text-emerald-400" />
-                <span>{session?.user?.companyName || "Smarthive Arena"}</span>
-              </div>
-
-              <div className="flex items-center gap-1.5 px-2.5 py-1.5 rounded-xl bg-emerald-500/10 border border-emerald-500/30 text-emerald-300 text-[11px] font-medium">
-                <MapPin className="w-3.5 h-3.5 text-emerald-400" />
-                <span>Zone: <strong className="text-white font-semibold">{zoneLabel}</strong></span>
+              <SnookaLogo size={32} className="rounded-lg flex-shrink-0" />
+              <div className="leading-tight">
+                <span className="font-extrabold text-sm tracking-tight text-white block">
+                  Snooka
+                </span>
+                <span className="text-[10px] text-emerald-400 font-mono block">
+                  snookahub.com
+                </span>
               </div>
             </div>
+
+            {/* Desktop Page Title (business & zone already live in the left sidebar) */}
+            <h1 className="hidden lg:block text-sm font-semibold text-white tracking-tight">
+              {activeTab === "overview"
+                ? "Overview"
+                : activeTab === "tables"
+                ? "Tables"
+                : activeTab === "cards"
+                ? "Staff Cards"
+                : activeTab === "financials"
+                ? "Reconciliations"
+                : "Settings"}
+            </h1>
           </div>
 
-          <div className="flex items-center gap-2 sm:gap-3">
-            {/* Unified Refresh & Sync Status Control */}
+          <div className="flex items-center gap-2 sm:gap-2.5">
+            {/* Compact Sync Status */}
             <button
               onClick={() => {
                 startTransition(() => {
@@ -1156,8 +1103,8 @@ export default function DashboardPage() {
                 });
               }}
               disabled={isPending}
-              className="flex items-center gap-2 px-3 py-1.5 rounded-xl bg-slate-800/80 hover:bg-slate-700/80 text-slate-300 hover:text-white text-xs font-medium border border-slate-700 transition-all shadow-sm"
-              title="Click to refresh telemetry immediately"
+              className="flex items-center gap-2 px-3 py-1.5 rounded-xl bg-slate-800/70 hover:bg-slate-800 text-slate-300 hover:text-white text-xs font-medium border border-slate-800 transition-colors"
+              title="Refresh live data"
             >
               <RefreshCw
                 className={`w-3.5 h-3.5 ${
@@ -1165,13 +1112,13 @@ export default function DashboardPage() {
                 }`}
               />
               <span className="flex items-center gap-1.5 text-[11px] font-mono">
-                <span className="w-1.5 h-1.5 rounded-full bg-emerald-400 animate-pulse" />
+                <span className="w-1.5 h-1.5 rounded-full bg-emerald-400" />
                 <span className="hidden md:inline text-slate-400">Synced</span>
-                <span className="text-emerald-400 font-semibold">{lastSyncTime}</span>
+                <span className="text-slate-200">{lastSyncTime}</span>
               </span>
             </button>
 
-            {/* Quick Pair Node Button */}
+            {/* Quick Add Table Button */}
             <button
               onClick={() => {
                 setClaimSerial("");
@@ -1182,40 +1129,19 @@ export default function DashboardPage() {
                 setClaimMsg(null);
                 setClaimModalOpen(true);
               }}
-              className="hidden sm:flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-200 text-xs font-semibold border border-slate-700 shadow-sm transition-all"
+              className="hidden sm:flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-slate-800/80 hover:bg-slate-700 text-slate-100 text-xs font-semibold border border-slate-700/80 transition-colors"
             >
-              <KeyRound className="w-3.5 h-3.5 text-emerald-400" />
-              <span>Pair Node</span>
+              <Plus className="w-3.5 h-3.5 text-emerald-400" />
+              <span>Add Table</span>
             </button>
 
-            {/* Program RFID Card Button */}
+            {/* Program Staff Card Button */}
             <button
-              onClick={() => setArmModalOpen(true)}
-              className="flex items-center gap-1.5 px-3.5 py-1.5 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-bold shadow-md shadow-emerald-950/60 transition-all"
+              onClick={() => openArmModal()}
+              className="flex items-center gap-1.5 px-3.5 py-1.5 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-semibold transition-colors"
             >
               <Radio className="w-3.5 h-3.5" />
               <span>Program Card</span>
-            </button>
-
-            {/* Switch to Admin Console (Visible only to Admins) */}
-            {isAdmin && (
-              <Link
-                href="/admin"
-                className="flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-blue-700/90 hover:bg-blue-600 text-white text-xs font-semibold shadow-md shadow-blue-950/60 border border-blue-500/40 transition-all"
-                title="Switch to Central Administrative Console"
-              >
-                <Shield className="w-3.5 h-3.5" />
-                <span className="hidden sm:inline">Admin Console</span>
-              </Link>
-            )}
-
-            {/* Sign Out (Desktop header action) */}
-            <button
-              onClick={() => signOut({ callbackUrl: "/auth/signin" })}
-              className="hidden sm:flex p-2 rounded-xl text-slate-400 hover:text-rose-400 hover:bg-rose-950/40 border border-transparent hover:border-rose-900/40 transition-all"
-              title="Sign Out"
-            >
-              <LogOut className="w-4 h-4" />
             </button>
           </div>
         </header>
@@ -1240,7 +1166,7 @@ export default function DashboardPage() {
                     {session?.user?.name || "Venue Owner"}
                   </div>
                   <div className="text-[10px] text-slate-400">
-                    {session?.user?.companyName || "Smarthive Arena"}
+                    {session?.user?.companyName || "Snooka Arena"}
                   </div>
                 </div>
               </div>
@@ -1398,13 +1324,13 @@ export default function DashboardPage() {
                 }}
                 className="flex-1 flex items-center justify-center gap-1.5 py-2 rounded-xl bg-slate-800 text-slate-200 border border-slate-700"
               >
-                <KeyRound className="w-3.5 h-3.5 text-emerald-400" />
-                <span>Pair Node</span>
+                <Plus className="w-3.5 h-3.5 text-emerald-400" />
+                <span>Add Table</span>
               </button>
               <button
                 onClick={() => {
                   setMobileMenuOpen(false);
-                  setArmModalOpen(true);
+                  openArmModal();
                 }}
                 className="flex-1 flex items-center justify-center gap-1.5 py-2 rounded-xl bg-emerald-600 text-white font-semibold"
               >
@@ -1416,23 +1342,29 @@ export default function DashboardPage() {
         )}
 
         {/* Content Area */}
-        <main className="flex-1 p-3.5 sm:p-6 lg:p-8 overflow-y-auto max-w-7xl w-full mx-auto space-y-6 pb-24 lg:pb-8">
-          {actionNotification && (
-            <div
-              className={`flex items-center gap-2.5 p-3.5 rounded-xl border text-xs sm:text-sm font-medium shadow-lg transition-all ${
-                actionNotification.type === "success"
-                  ? "bg-emerald-950/70 border-emerald-700/80 text-emerald-300"
-                  : "bg-rose-950/70 border-rose-700/80 text-rose-300"
-              }`}
-            >
-              {actionNotification.type === "success" ? (
-                <CheckCircle2 className="w-4 h-4 flex-shrink-0 text-emerald-400" />
-              ) : (
-                <AlertTriangle className="w-4 h-4 flex-shrink-0 text-rose-400" />
-              )}
-              <span>{actionNotification.text}</span>
-            </div>
-          )}
+        <main className="flex-1 p-3.5 sm:p-6 lg:p-8 overflow-y-auto max-w-7xl w-full mx-auto space-y-6 pb-28 lg:pb-8">
+          <AnimatePresence>
+            {actionNotification && (
+              <motion.div
+                initial={{ opacity: 0, y: -8, scale: 0.98 }}
+                animate={{ opacity: 1, y: 0, scale: 1 }}
+                exit={{ opacity: 0, y: -6, scale: 0.98 }}
+                transition={SPRING_SNAPPY}
+                className={`flex items-center gap-2.5 p-3.5 rounded-xl border text-xs sm:text-sm font-medium shadow-lg ${
+                  actionNotification.type === "success"
+                    ? "bg-emerald-950/75 border-emerald-700/80 text-emerald-300"
+                    : "bg-rose-950/75 border-rose-700/80 text-rose-300"
+                }`}
+              >
+                {actionNotification.type === "success" ? (
+                  <CheckCircle2 className="w-4 h-4 flex-shrink-0 text-emerald-400" />
+                ) : (
+                  <AlertTriangle className="w-4 h-4 flex-shrink-0 text-rose-400" />
+                )}
+                <span>{actionNotification.text}</span>
+              </motion.div>
+            )}
+          </AnimatePresence>
 
           {errorMsg && (
             <div className="flex items-center gap-3 p-4 rounded-xl bg-rose-950/40 border border-rose-800 text-rose-300 text-sm">
@@ -1440,6 +1372,84 @@ export default function DashboardPage() {
               <span>{errorMsg}</span>
             </div>
           )}
+
+          {/* Page-specific SkeletonHandoff for initial cold load only */}
+          <SkeletonHandoff
+            loading={loading}
+            skeleton={
+              activeTab === "tables" ? (
+                <div className="space-y-5 animate-pulse">
+                  <div className="flex items-center justify-between gap-4">
+                    <div className="space-y-2">
+                      <div className="h-5 w-48 rounded-lg bg-slate-800/80" />
+                      <div className="h-3.5 w-72 rounded-lg bg-slate-900" />
+                    </div>
+                    <div className="h-9 w-36 rounded-xl bg-slate-800/80" />
+                  </div>
+                  <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-5">
+                    {[0, 1, 2].map((i) => (
+                      <div key={i} className="h-64 rounded-2xl bg-slate-900/80 border border-slate-800 p-5 space-y-4">
+                        <div className="flex justify-between">
+                          <div className="h-4 w-28 rounded bg-slate-800" />
+                          <div className="h-5 w-16 rounded-full bg-slate-800" />
+                        </div>
+                        <div className="space-y-2.5 pt-2">
+                          <div className="h-3 w-full rounded bg-slate-800/60" />
+                          <div className="h-3 w-4/5 rounded bg-slate-800/60" />
+                          <div className="h-3 w-3/5 rounded bg-slate-800/60" />
+                        </div>
+                        <div className="h-10 w-full rounded-xl bg-slate-800/80 mt-6" />
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              ) : activeTab === "cards" ? (
+                <div className="space-y-5 animate-pulse">
+                  <div className="flex items-center justify-between">
+                    <div className="h-5 w-52 rounded-lg bg-slate-800/80" />
+                    <div className="h-9 w-40 rounded-xl bg-slate-800/80" />
+                  </div>
+                  <div className="rounded-2xl bg-slate-900/80 border border-slate-800 p-5 space-y-3">
+                    <div className="h-8 w-full rounded-lg bg-slate-800/70" />
+                    {[0, 1, 2, 3].map((i) => (
+                      <div key={i} className="h-12 w-full rounded-xl bg-slate-800/40" />
+                    ))}
+                  </div>
+                </div>
+              ) : activeTab === "financials" ? (
+                <div className="space-y-5 animate-pulse">
+                  <div className="flex items-center justify-between">
+                    <div className="h-5 w-56 rounded-lg bg-slate-800/80" />
+                    <div className="h-9 w-40 rounded-xl bg-slate-800/80" />
+                  </div>
+                  <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
+                    {[0, 1, 2].map((i) => (
+                      <div key={i} className="h-24 rounded-2xl bg-slate-900/80 border border-slate-800" />
+                    ))}
+                  </div>
+                  <div className="h-72 rounded-2xl bg-slate-900/80 border border-slate-800" />
+                </div>
+              ) : activeTab === "settings" ? (
+                <div className="grid grid-cols-1 xl:grid-cols-5 gap-6 animate-pulse">
+                  <div className="xl:col-span-2 h-96 rounded-2xl bg-slate-900/80 border border-slate-800" />
+                  <div className="xl:col-span-3 h-96 rounded-2xl bg-slate-900/80 border border-slate-800" />
+                </div>
+              ) : (
+                <div className="space-y-6 animate-pulse">
+                  <div className="h-16 rounded-2xl bg-slate-900/80 border border-slate-800" />
+                  <div className="grid grid-cols-2 lg:grid-cols-4 gap-3 sm:gap-4">
+                    {[0, 1, 2, 3].map((i) => (
+                      <div key={i} className="h-28 rounded-2xl bg-slate-900/80 border border-slate-800" />
+                    ))}
+                  </div>
+                  <div className="grid grid-cols-1 lg:grid-cols-3 gap-5">
+                    <div className="lg:col-span-2 h-72 rounded-2xl bg-slate-900/80 border border-slate-800" />
+                    <div className="h-72 rounded-2xl bg-slate-900/80 border border-slate-800" />
+                  </div>
+                </div>
+              )
+            }
+          >
 
           {/* TAB 1: OVERVIEW */}
           {activeTab === "overview" && (
@@ -1688,7 +1698,7 @@ export default function DashboardPage() {
                           }}
                           className="mt-3 px-3 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-semibold transition-all shadow-md"
                         >
-                          Pair Table
+                          Add Table
                         </button>
                       </div>
                     ) : (
@@ -1993,7 +2003,7 @@ export default function DashboardPage() {
                     className="flex items-center gap-1.5 px-3 py-2 rounded-lg bg-emerald-700/80 hover:bg-emerald-600 text-white text-xs font-semibold shadow-md transition-all border border-emerald-500/40"
                   >
                     <KeyRound className="w-4 h-4" />
-                    <span>Pair Hardware Device</span>
+                    <span>Add Table</span>
                   </button>
                   <button
                     onClick={() => {
@@ -2035,7 +2045,7 @@ export default function DashboardPage() {
                       className="flex items-center gap-1.5 px-3.5 py-2 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-semibold transition-all shadow-md"
                     >
                       <KeyRound className="w-4 h-4" />
-                      <span>Pair Table Node</span>
+                      <span>Add Table</span>
                     </button>
                     <button
                       onClick={() => {
@@ -2238,8 +2248,7 @@ export default function DashboardPage() {
                       <div className="flex items-center justify-between gap-2">
                         <button
                           onClick={() => {
-                            setArmTargetDevice(t.deviceId);
-                            setArmModalOpen(true);
+                            openArmModal(t.deviceId);
                           }}
                           className="flex-1 flex items-center justify-center gap-1.5 px-3 py-1.5 rounded-lg bg-slate-800/90 hover:bg-slate-700 text-emerald-400 text-xs font-medium border border-slate-700"
                         >
@@ -2273,13 +2282,15 @@ export default function DashboardPage() {
                           <Sliders className="w-3.5 h-3.5" />
                         </button>
 
-                        <button
-                          onClick={() => handleDeleteTable(t.deviceId, t.name)}
-                          className="p-2 rounded-lg bg-slate-800 hover:bg-rose-500/20 text-slate-400 hover:text-rose-400 border border-slate-700 hover:border-rose-500/40 transition-colors"
-                          title="Delete / Unpair Table"
-                        >
-                          <Trash2 className="w-3.5 h-3.5" />
-                        </button>
+                        <HoldToConfirmButton
+                          onConfirm={() => handleDeleteTable(t.deviceId, t.name)}
+                          label="Hold"
+                          holdingLabel="..."
+                          doneLabel="Removed"
+                          icon={<Trash2 className="w-3.5 h-3.5" />}
+                          compact
+                          className="px-2.5"
+                        />
                       </div>
                     </div>
                   </div>
@@ -2304,18 +2315,11 @@ export default function DashboardPage() {
                 </div>
                 <div className="flex items-center gap-2">
                   <button
-                    onClick={() => setCardModalOpen(true)}
-                    className="flex items-center gap-1.5 px-3.5 py-2 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-200 text-xs font-medium border border-slate-700"
-                  >
-                    <Plus className="w-3.5 h-3.5" />
-                    <span>Manual Add Card</span>
-                  </button>
-                  <button
-                    onClick={() => setArmModalOpen(true)}
-                    className="flex items-center gap-1.5 px-3.5 py-2 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-semibold shadow-md"
+                    onClick={() => openArmModal()}
+                    className="flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-semibold transition-colors"
                   >
                     <Radio className="w-3.5 h-3.5" />
-                    <span>Over-The-Air Program</span>
+                    <span>Program Card</span>
                   </button>
                 </div>
               </div>
@@ -2381,13 +2385,14 @@ export default function DashboardPage() {
                               </>
                             )}
                           </button>
-                          <button
-                            onClick={() => handleDeleteCard(c.cardUid)}
-                            className="p-2 rounded-xl bg-slate-800 text-slate-400 hover:text-rose-400 hover:bg-rose-950/40 border border-slate-700"
-                            title="Remove Card"
-                          >
-                            <Trash2 className="w-4 h-4" />
-                          </button>
+                          <HoldToConfirmButton
+                            onConfirm={() => handleDeleteCard(c.cardUid)}
+                            label="Hold"
+                            holdingLabel="..."
+                            doneLabel="Removed"
+                            icon={<Trash2 className="w-3.5 h-3.5" />}
+                            compact
+                          />
                         </div>
                       </div>
                     ))
@@ -2402,9 +2407,10 @@ export default function DashboardPage() {
                         <th className="pb-3 font-medium">Card UID</th>
                         <th className="pb-3 font-medium">Staff Member</th>
                         <th className="pb-3 font-medium">Role</th>
+                        <th className="pb-3 font-medium">Table Access</th>
                         <th className="pb-3 font-medium">Status</th>
                         <th className="pb-3 font-medium">Games Unlocked</th>
-                        <th className="pb-3 font-medium">Revenue Accounted</th>
+                        <th className="pb-3 font-medium">Revenue</th>
                         <th className="pb-3 font-medium">Last Active</th>
                         <th className="pb-3 font-medium text-right">Actions</th>
                       </tr>
@@ -2412,25 +2418,19 @@ export default function DashboardPage() {
                     <tbody className="divide-y divide-slate-800/60">
                       {cards.length === 0 ? (
                         <tr>
-                          <td colSpan={8} className="py-12 text-center text-slate-500">
+                          <td colSpan={9} className="py-12 text-center text-slate-500">
                             <div className="flex flex-col items-center justify-center gap-2">
                               <CreditCard className="w-8 h-8 text-slate-600" />
-                              <p className="text-sm font-semibold text-slate-300">No RFID Cards Enrolled</p>
+                              <p className="text-sm font-semibold text-slate-300">No Staff Cards Yet</p>
                               <p className="text-xs text-slate-500 max-w-sm">
-                                Enroll manager or staff RFID cards wirelessly by arming a table reader, or enter an existing card UID manually.
+                                Program a staff card wirelessly by tapping a blank card on any online table reader.
                               </p>
                               <div className="flex flex-wrap items-center justify-center gap-2 mt-3">
                                 <button
-                                  onClick={() => setArmModalOpen(true)}
-                                  className="px-3 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-semibold shadow-md"
+                                  onClick={() => openArmModal()}
+                                  className="px-3.5 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-semibold"
                                 >
-                                  Over-The-Air Program
-                                </button>
-                                <button
-                                  onClick={() => setCardModalOpen(true)}
-                                  className="px-3 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-300 text-xs font-medium border border-slate-700"
-                                >
-                                  Manual Add Card
+                                  Program Card
                                 </button>
                               </div>
                             </div>
@@ -2452,6 +2452,26 @@ export default function DashboardPage() {
                               <span className="text-[10px] px-2 py-0.5 rounded font-mono uppercase bg-slate-800 text-slate-300">
                                 {c.role}
                               </span>
+                            </td>
+                            <td className="py-3">
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  const isAll =
+                                    !c.assignedTables ||
+                                    c.assignedTables.length === 0 ||
+                                    c.assignedTables.includes("*") ||
+                                    c.assignedTables.includes("ALL");
+                                  setEditAccessCard(c);
+                                  setEditAccessMode(isAll ? "all" : "selected");
+                                  setEditAccessTables(isAll ? [] : c.assignedTables);
+                                }}
+                                className="inline-flex items-center gap-1.5 text-[11px] px-2.5 py-1 rounded-lg bg-slate-800/80 hover:bg-slate-700 border border-slate-700/80 text-slate-200 transition-colors"
+                                title="Click to change which tables this staff card can unlock"
+                              >
+                                <Server className="w-3 h-3 text-emerald-400" />
+                                <span>{formatAssignedTables(c.assignedTables)}</span>
+                              </button>
                             </td>
                             <td className="py-3">
                               <button
@@ -2483,12 +2503,15 @@ export default function DashboardPage() {
                               {c.lastUsedAt ? new Date(c.lastUsedAt).toLocaleTimeString() : "Never"}
                             </td>
                             <td className="py-3 text-right">
-                              <button
-                                onClick={() => handleDeleteCard(c.cardUid)}
-                                className="p-1.5 rounded-lg bg-slate-800/80 hover:bg-rose-900/60 text-slate-400 hover:text-rose-300"
-                              >
-                                <Trash2 className="w-3.5 h-3.5" />
-                              </button>
+                              <HoldToConfirmButton
+                                onConfirm={() => handleDeleteCard(c.cardUid)}
+                                label="Hold"
+                                holdingLabel="..."
+                                doneLabel="Removed"
+                                icon={<Trash2 className="w-3.5 h-3.5" />}
+                                compact
+                                className="min-h-[34px] px-2.5 py-1 text-[11px]"
+                              />
                             </td>
                           </tr>
                         ))
@@ -3007,12 +3030,13 @@ export default function DashboardPage() {
               notify={showNotification}
             />
           )}
+          </SkeletonHandoff>
         </main>
       </div>
 
       {/* MODAL 1: ARM CARD WRITER */}
       {armModalOpen && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/75 backdrop-blur-sm">
+        <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/75 backdrop-blur-md">
           <div className="bg-slate-900 border border-slate-800 rounded-2xl max-w-md w-full p-6 shadow-2xl space-y-4">
             <div className="flex items-center justify-between border-b border-slate-800 pb-3">
               <div className="flex items-center gap-2">
@@ -3033,26 +3057,90 @@ export default function DashboardPage() {
               Select an online table node. Once armed, hold any blank MIFARE 1K card or keyfob against the table&apos;s RFID Pod. The device will encode the staff credentials and upload the new UID to MongoDB.
             </p>
 
-            <form onSubmit={handleArmWriter} className="space-y-3">
+            <form onSubmit={handleArmWriter} className="space-y-4">
               <div>
                 <label className="block text-xs font-medium text-slate-300 mb-1">
-                  Target Table Node
+                  Reader to tap card on
                 </label>
                 <select
                   value={armTargetDevice}
                   onChange={(e) => setArmTargetDevice(e.target.value)}
-                  className="w-full px-3 py-2 rounded-lg bg-slate-800 border border-slate-700 text-xs text-white"
+                  className="w-full min-h-[40px] px-3 py-2 rounded-xl bg-slate-800 border border-slate-700 text-xs text-white"
                 >
                   {tables.length === 0 ? (
-                    <option value="">No tables configured - Pair or Add a Table first</option>
+                    <option value="">No tables yet — add a table first</option>
                   ) : (
                     tables.map((t) => (
                       <option key={t.deviceId} value={t.deviceId}>
-                        {t.name} ({t.deviceId})
+                        {t.name} {t.isOnline ? "(Online)" : "(Offline)"}
                       </option>
                     ))
                   )}
                 </select>
+                <p className="text-[11px] text-slate-500 mt-1">
+                  Pick any nearby table to scan the blank card. Which tables the card can unlock is set below.
+                </p>
+              </div>
+
+              <div>
+                <label className="block text-xs font-medium text-slate-300 mb-1.5">
+                  Tables this card can unlock
+                </label>
+                <div className="grid grid-cols-2 gap-1.5 p-1 rounded-xl bg-slate-950/70 border border-slate-800 mb-2">
+                  <button
+                    type="button"
+                    onClick={() => setArmAccessMode("all")}
+                    className={`min-h-[36px] rounded-lg text-xs font-semibold transition-colors ${
+                      armAccessMode === "all"
+                        ? "bg-emerald-600 text-white"
+                        : "text-slate-400 hover:text-white"
+                    }`}
+                  >
+                    All Tables
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setArmAccessMode("selected")}
+                    className={`min-h-[36px] rounded-lg text-xs font-semibold transition-colors ${
+                      armAccessMode === "selected"
+                        ? "bg-emerald-600 text-white"
+                        : "text-slate-400 hover:text-white"
+                    }`}
+                  >
+                    Select Tables ({armSelectedTables.length})
+                  </button>
+                </div>
+
+                {armAccessMode === "selected" && (
+                  <div className="flex flex-wrap gap-1.5 p-2.5 rounded-xl bg-slate-950/50 border border-slate-800 max-h-32 overflow-y-auto">
+                    {tables.length === 0 ? (
+                      <span className="text-[11px] text-slate-500">No tables available.</span>
+                    ) : (
+                      tables.map((t) => {
+                        const checked = armSelectedTables.includes(t.deviceId);
+                        return (
+                          <button
+                            key={t.deviceId}
+                            type="button"
+                            onClick={() =>
+                              setArmSelectedTables((prev) =>
+                                checked ? prev.filter((id) => id !== t.deviceId) : [...prev, t.deviceId]
+                              )
+                            }
+                            className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-xs font-medium border transition-colors ${
+                              checked
+                                ? "bg-emerald-500/15 border-emerald-500/50 text-emerald-300"
+                                : "bg-slate-800/80 border-slate-700 text-slate-400 hover:text-white"
+                            }`}
+                          >
+                            {checked && <Check className="w-3 h-3" />}
+                            <span>{t.name}</span>
+                          </button>
+                        );
+                      })
+                    )}
+                  </div>
+                )}
               </div>
 
               <div>
@@ -3065,22 +3153,54 @@ export default function DashboardPage() {
                   placeholder="e.g. Ibrahim Musa"
                   value={armStaffName}
                   onChange={(e) => setArmStaffName(e.target.value)}
-                  className="w-full px-3 py-2 rounded-lg bg-slate-800 border border-slate-700 text-xs text-white"
+                  className="w-full min-h-[40px] px-3 py-2 rounded-xl bg-slate-800 border border-slate-700 text-xs text-white"
                 />
               </div>
 
               <div className="grid grid-cols-2 gap-3">
                 <div>
-                  <label className="block text-xs font-medium text-slate-300 mb-1">
-                    Staff ID
-                  </label>
+                  <div className="flex items-center justify-between mb-1">
+                    <label className="text-xs font-medium text-slate-300">Staff ID</label>
+                    <div className="inline-flex rounded-lg bg-slate-800 p-0.5 text-[10px]">
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setArmStaffIdMode("auto");
+                          setArmStaffId(getNextAutoStaffId());
+                        }}
+                        className={`px-2 py-0.5 rounded-md font-semibold transition-colors ${
+                          armStaffIdMode === "auto"
+                            ? "bg-emerald-600 text-white"
+                            : "text-slate-400 hover:text-white"
+                        }`}
+                      >
+                        Auto
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setArmStaffIdMode("manual")}
+                        className={`px-2 py-0.5 rounded-md font-semibold transition-colors ${
+                          armStaffIdMode === "manual"
+                            ? "bg-emerald-600 text-white"
+                            : "text-slate-400 hover:text-white"
+                        }`}
+                      >
+                        Manual
+                      </button>
+                    </div>
+                  </div>
                   <input
                     type="text"
                     required
-                    placeholder="EMP-012"
+                    readOnly={armStaffIdMode === "auto"}
+                    placeholder="STF-001"
                     value={armStaffId}
                     onChange={(e) => setArmStaffId(e.target.value)}
-                    className="w-full px-3 py-2 rounded-lg bg-slate-800 border border-slate-700 text-xs text-white font-mono uppercase"
+                    className={`w-full min-h-[40px] px-3 py-2 rounded-xl border text-xs font-mono uppercase ${
+                      armStaffIdMode === "auto"
+                        ? "bg-slate-900 border-slate-800 text-emerald-300 cursor-default"
+                        : "bg-slate-800 border-slate-700 text-white"
+                    }`}
                   />
                 </div>
                 <div>
@@ -3090,7 +3210,7 @@ export default function DashboardPage() {
                   <select
                     value={armRole}
                     onChange={(e) => setArmRole(e.target.value)}
-                    className="w-full px-3 py-2 rounded-lg bg-slate-800 border border-slate-700 text-xs text-white"
+                    className="w-full min-h-[40px] px-3 py-2 rounded-xl bg-slate-800 border border-slate-700 text-xs text-white"
                   >
                     <option value="staff">Staff</option>
                     <option value="manager">Manager</option>
@@ -3101,7 +3221,7 @@ export default function DashboardPage() {
               </div>
 
               {armStatusMsg && (
-                <div className="p-3 rounded-lg bg-emerald-950/40 border border-emerald-800 text-emerald-300 text-xs font-mono">
+                <div className="p-3 rounded-xl bg-emerald-950/40 border border-emerald-800 text-emerald-300 text-xs">
                   {armStatusMsg}
                 </div>
               )}
@@ -3110,15 +3230,16 @@ export default function DashboardPage() {
                 <button
                   type="button"
                   onClick={() => setArmModalOpen(false)}
-                  className="px-4 py-2 rounded-lg bg-slate-800 text-slate-300 hover:text-white text-xs font-medium"
+                  className="min-h-[40px] px-4 py-2 rounded-xl bg-slate-800 text-slate-300 hover:text-white text-xs font-medium"
                 >
                   Cancel
                 </button>
                 <button
                   type="submit"
-                  className="px-4 py-2 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-semibold shadow-md"
+                  disabled={!armTargetDevice || (armAccessMode === "selected" && armSelectedTables.length === 0)}
+                  className="min-h-[40px] px-4 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-semibold disabled:opacity-45 disabled:cursor-not-allowed"
                 >
-                  Arm RFID Reader (60s)
+                  Arm Reader (60s)
                 </button>
               </div>
             </form>
@@ -3126,92 +3247,94 @@ export default function DashboardPage() {
         </div>
       )}
 
-      {/* MODAL 2: ADD MANUAL CARD */}
-      {cardModalOpen && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/75 backdrop-blur-sm">
+      {/* MODAL: EDIT CARD TABLE ACCESS */}
+      {editAccessCard && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/75 backdrop-blur-md">
           <div className="bg-slate-900 border border-slate-800 rounded-2xl max-w-md w-full p-6 shadow-2xl space-y-4">
             <div className="flex items-center justify-between border-b border-slate-800 pb-3">
-              <h3 className="text-sm font-bold text-white flex items-center gap-2">
-                <Plus className="w-4 h-4 text-emerald-400" />
-                Add RFID Card Manually
-              </h3>
+              <div>
+                <h3 className="text-sm font-bold text-white">Table Access · {editAccessCard.staffName}</h3>
+                <p className="text-[11px] text-slate-400 font-mono mt-0.5">{editAccessCard.cardUid}</p>
+              </div>
               <button
-                onClick={() => setCardModalOpen(false)}
+                onClick={() => setEditAccessCard(null)}
                 className="p-1 rounded-lg text-slate-400 hover:text-white"
               >
                 <X className="w-4 h-4" />
               </button>
             </div>
 
-            <form onSubmit={handleAddManualCard} className="space-y-3">
-              <div>
-                <label className="block text-xs font-medium text-slate-300 mb-1">
-                  Card UID (Hex Format)
-                </label>
-                <input
-                  type="text"
-                  required
-                  placeholder="e.g. 04:A2:3B:5C"
-                  value={newCardUid}
-                  onChange={(e) => setNewCardUid(e.target.value)}
-                  className="w-full px-3 py-2 rounded-lg bg-slate-800 border border-slate-700 text-xs text-white font-mono uppercase"
-                />
+            <form onSubmit={handleSaveCardTableAccess} className="space-y-4">
+              <div className="grid grid-cols-2 gap-1.5 p-1 rounded-xl bg-slate-950/70 border border-slate-800">
+                <button
+                  type="button"
+                  onClick={() => setEditAccessMode("all")}
+                  className={`min-h-[38px] rounded-lg text-xs font-semibold transition-colors ${
+                    editAccessMode === "all"
+                      ? "bg-emerald-600 text-white"
+                      : "text-slate-400 hover:text-white"
+                  }`}
+                >
+                  All Tables
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setEditAccessMode("selected")}
+                  className={`min-h-[38px] rounded-lg text-xs font-semibold transition-colors ${
+                    editAccessMode === "selected"
+                      ? "bg-emerald-600 text-white"
+                      : "text-slate-400 hover:text-white"
+                  }`}
+                >
+                  Select Tables ({editAccessTables.length})
+                </button>
               </div>
 
-              <div>
-                <label className="block text-xs font-medium text-slate-300 mb-1">
-                  Staff Member Name
-                </label>
-                <input
-                  type="text"
-                  required
-                  placeholder="e.g. Samuel Ade"
-                  value={newCardStaffName}
-                  onChange={(e) => setNewCardStaffName(e.target.value)}
-                  className="w-full px-3 py-2 rounded-lg bg-slate-800 border border-slate-700 text-xs text-white"
-                />
-              </div>
-
-              <div className="grid grid-cols-2 gap-3">
-                <div>
-                  <label className="block text-xs font-medium text-slate-300 mb-1">
-                    Staff ID
-                  </label>
-                  <input
-                    type="text"
-                    required
-                    placeholder="EMP-004"
-                    value={newCardStaffId}
-                    onChange={(e) => setNewCardStaffId(e.target.value)}
-                    className="w-full px-3 py-2 rounded-lg bg-slate-800 border border-slate-700 text-xs text-white font-mono uppercase"
-                  />
+              {editAccessMode === "selected" ? (
+                <div className="flex flex-wrap gap-1.5 p-3 rounded-xl bg-slate-950/50 border border-slate-800 max-h-40 overflow-y-auto">
+                  {tables.map((t) => {
+                    const checked = editAccessTables.includes(t.deviceId);
+                    return (
+                      <button
+                        key={t.deviceId}
+                        type="button"
+                        onClick={() =>
+                          setEditAccessTables((prev) =>
+                            checked ? prev.filter((id) => id !== t.deviceId) : [...prev, t.deviceId]
+                          )
+                        }
+                        className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-medium border transition-colors ${
+                          checked
+                            ? "bg-emerald-500/15 border-emerald-500/50 text-emerald-300"
+                            : "bg-slate-800/80 border-slate-700 text-slate-400 hover:text-white"
+                        }`}
+                      >
+                        {checked && <Check className="w-3 h-3" />}
+                        <span>{t.name}</span>
+                      </button>
+                    );
+                  })}
                 </div>
-                <div>
-                  <label className="block text-xs font-medium text-slate-300 mb-1">
-                    Daily Limit (Racks)
-                  </label>
-                  <input
-                    type="number"
-                    value={newCardLimit}
-                    onChange={(e) => setNewCardLimit(Number(e.target.value))}
-                    className="w-full px-3 py-2 rounded-lg bg-slate-800 border border-slate-700 text-xs text-white font-mono"
-                  />
-                </div>
-              </div>
+              ) : (
+                <p className="text-xs text-slate-400">
+                  This card can unlock every table in your venue, including any new tables you add later.
+                </p>
+              )}
 
               <div className="pt-2 flex items-center justify-end gap-2">
                 <button
                   type="button"
-                  onClick={() => setCardModalOpen(false)}
-                  className="px-4 py-2 rounded-lg bg-slate-800 text-slate-300 hover:text-white text-xs font-medium"
+                  onClick={() => setEditAccessCard(null)}
+                  className="min-h-[40px] px-4 py-2 rounded-xl bg-slate-800 text-slate-300 hover:text-white text-xs font-medium"
                 >
                   Cancel
                 </button>
                 <button
                   type="submit"
-                  className="px-4 py-2 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-semibold shadow-md"
+                  disabled={editAccessBusy || (editAccessMode === "selected" && editAccessTables.length === 0)}
+                  className="min-h-[40px] px-4 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-semibold disabled:opacity-45 disabled:cursor-not-allowed"
                 >
-                  Save Card to Whitelist
+                  {editAccessBusy ? "Saving..." : "Save Access"}
                 </button>
               </div>
             </form>
@@ -3221,7 +3344,7 @@ export default function DashboardPage() {
 
       {/* MODAL 3: ADD/EDIT TABLE */}
       {tableModalOpen && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/75 backdrop-blur-sm">
+        <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/75 backdrop-blur-md">
           <div className="bg-slate-900 border border-slate-800 rounded-2xl max-w-md w-full p-6 shadow-2xl space-y-4">
             <div className="flex items-center justify-between border-b border-slate-800 pb-3">
               <h3 className="text-sm font-bold text-white flex items-center gap-2">
@@ -3344,13 +3467,13 @@ export default function DashboardPage() {
 
       {/* MODAL 4: PAIR / CLAIM HARDWARE NODE */}
       {claimModalOpen && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/75 backdrop-blur-sm animate-in fade-in">
+        <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/75 backdrop-blur-md">
           <div className="bg-slate-900 border border-slate-800 rounded-2xl max-w-md w-full p-6 shadow-2xl space-y-4">
             <div className="flex items-center justify-between border-b border-slate-800 pb-3">
               <div className="flex items-center gap-2">
                 <KeyRound className="w-5 h-5 text-emerald-400" />
                 <h3 className="text-sm font-bold text-white">
-                  Pair Hardware Snooker Node
+                  Add Snooker Table
                 </h3>
               </div>
               <button
@@ -3480,7 +3603,7 @@ export default function DashboardPage() {
                   className="flex items-center gap-1.5 px-4 py-2 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-semibold shadow-md transition-all disabled:opacity-50"
                 >
                   <KeyRound className="w-3.5 h-3.5" />
-                  <span>{claimBusy ? "Verifying..." : "Verify & Pair Node"}</span>
+                  <span>{claimBusy ? "Verifying..." : "Verify & Add Table"}</span>
                 </button>
               </div>
             </form>
@@ -3490,7 +3613,7 @@ export default function DashboardPage() {
 
       {/* MODAL 5: RECORD SHIFT RECONCILIATION */}
       {recModalOpen && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/75 backdrop-blur-sm animate-in fade-in">
+        <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/75 backdrop-blur-md">
           <div className="bg-slate-900 border border-slate-800 rounded-2xl max-w-md w-full p-6 shadow-2xl space-y-4">
             <div className="flex items-center justify-between border-b border-slate-800 pb-3">
               <div className="flex items-center gap-2">
@@ -3683,7 +3806,7 @@ export default function DashboardPage() {
 
       {/* Firmware Remote Cloud OTA Modal */}
       {otaModalOpen && (
-        <div className="fixed inset-0 z-50 bg-black/75 backdrop-blur-sm flex items-center justify-center p-4">
+        <div className="fixed inset-0 z-50 bg-black/75 backdrop-blur-md flex items-center justify-center p-4">
           <div className="w-full max-w-lg rounded-2xl bg-slate-900 border border-slate-800 p-6 shadow-2xl relative">
             <button
               onClick={() => {
@@ -3833,95 +3956,56 @@ export default function DashboardPage() {
         </div>
       )}
 
-      {/* Persistent Mobile Bottom Navigation Bar (< lg) */}
-      <nav className="lg:hidden fixed bottom-0 left-0 right-0 z-40 bg-slate-900/95 backdrop-blur-xl border-t border-slate-800 px-2 py-1.5 flex items-center justify-around shadow-2xl">
-        <button
-          onClick={() => changeTab("overview")}
-          className={`flex flex-col items-center gap-1 py-1.5 px-3 rounded-xl transition-all ${
-            activeTab === "overview"
-              ? "text-emerald-400 font-bold"
-              : "text-slate-400 hover:text-slate-200"
-          }`}
-        >
-          <LayoutDashboard className="w-5 h-5" />
-          <span className="text-[10px]">Overview</span>
-        </button>
-
-        <button
-          onClick={() => changeTab("tables")}
-          className={`flex flex-col items-center gap-1 py-1.5 px-3 rounded-xl relative transition-all ${
-            activeTab === "tables"
-              ? "text-emerald-400 font-bold"
-              : "text-slate-400 hover:text-slate-200"
-          }`}
-        >
-          <Server className="w-5 h-5" />
-          <span className="text-[10px]">Tables</span>
-          {tables.length > 0 && (
-            <span className="absolute top-1 right-2 px-1 min-w-[14px] h-3.5 rounded-full bg-slate-800 text-[9px] font-mono text-emerald-400 flex items-center justify-center border border-slate-700">
-              {tables.length}
-            </span>
-          )}
-        </button>
-
-        <button
-          onClick={() => changeTab("cards")}
-          className={`flex flex-col items-center gap-1 py-1.5 px-3 rounded-xl relative transition-all ${
-            activeTab === "cards"
-              ? "text-emerald-400 font-bold"
-              : "text-slate-400 hover:text-slate-200"
-          }`}
-        >
-          <CreditCard className="w-5 h-5" />
-          <span className="text-[10px]">Cards</span>
-          {cards.length > 0 && (
-            <span className="absolute top-1 right-2 px-1 min-w-[14px] h-3.5 rounded-full bg-slate-800 text-[9px] font-mono text-emerald-400 flex items-center justify-center border border-slate-700">
-              {cards.length}
-            </span>
-          )}
-        </button>
-
-        <button
-          onClick={() => changeTab("financials")}
-          className={`flex flex-col items-center gap-1 py-1.5 px-3 rounded-xl relative transition-all ${
-            activeTab === "financials"
-              ? "text-emerald-400 font-bold"
-              : "text-slate-400 hover:text-slate-200"
-          }`}
-        >
-          <Receipt className="w-5 h-5" />
-          <span className="text-[10px]">Reconcile</span>
-          {summary && summary.securityAlertsToday > 0 && (
-            <span className="absolute top-1 right-2 px-1 min-w-[14px] h-3.5 rounded-full bg-rose-500 text-[9px] font-mono text-white flex items-center justify-center">
-              {summary.securityAlertsToday}
-            </span>
-          )}
-        </button>
-
-        <button
-          onClick={() => changeTab("settings")}
-          className={`flex flex-col items-center gap-1 py-1.5 px-3 rounded-xl transition-all ${
-            activeTab === "settings"
-              ? "text-emerald-400 font-bold"
-              : "text-slate-400 hover:text-slate-200"
-          }`}
-        >
-          <Settings className="w-5 h-5" />
-          <span className="text-[10px]">Settings</span>
-        </button>
-
-        {/* Mobile Admin Console Switcher */}
-        {isAdmin && (
-          <Link
-            href="/admin"
-            className="flex flex-col items-center gap-1 py-1.5 px-3 rounded-xl text-blue-400 hover:text-blue-300 transition-all"
-            title="Switch to Admin Console"
-          >
-            <Shield className="w-5 h-5" />
-            <span className="text-[10px] font-bold">Admin</span>
-          </Link>
-        )}
-      </nav>
+      {/* Detached Glassmorphic Floating Mobile Navigation Dock (< lg) */}
+      <FloatingMobileDock
+        activeId={activeTab}
+        onSelect={(id) => changeTab(id as DashboardTab)}
+        items={[
+          {
+            id: "overview",
+            label: "Overview",
+            icon: <LayoutDashboard className="w-5 h-5" />,
+          },
+          {
+            id: "tables",
+            label: "Tables",
+            icon: <Server className="w-5 h-5" />,
+            badge: tables.length,
+            shortcutLabel: "Shortcut: Pair new table",
+            onLongPress: () => {
+              setClaimSerial("");
+              setClaimPin("");
+              setClaimTableName(`Table 0${tables.length + 1}`);
+              setClaimVenue(defaultTableZone);
+              setClaimPrice(500);
+              setClaimMsg(null);
+              setClaimModalOpen(true);
+            },
+          },
+          {
+            id: "cards",
+            label: "Cards",
+            icon: <CreditCard className="w-5 h-5" />,
+            badge: cards.length,
+            shortcutLabel: "Shortcut: Program RFID card",
+            onLongPress: () => openArmModal(),
+          },
+          {
+            id: "financials",
+            label: "Reconcile",
+            icon: <Receipt className="w-5 h-5" />,
+            badge: summary?.securityAlertsToday || 0,
+            badgeTone: "alert",
+            shortcutLabel: "Shortcut: Record shift cash",
+            onLongPress: () => setRecModalOpen(true),
+          },
+          {
+            id: "settings",
+            label: "Settings",
+            icon: <Settings className="w-5 h-5" />,
+          },
+        ]}
+      />
     </div>
   );
 }

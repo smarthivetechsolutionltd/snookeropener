@@ -15,6 +15,7 @@
 #include <sys/time.h>
 #include <WiFiUdp.h>
 #include "web_pages.h"
+#include "sim800l_failover.h"
 
 #define FIRMWARE_VERSION "Smarthive Pool V2.2-Adrenaleine"
 
@@ -1008,6 +1009,12 @@ void handleAPI() {
   json += "\"stress_active\":" + String(stressTestActive ? "true" : "false") + ",";
   json += "\"stress_done\":" + String(stressTestDone) + ",";
   json += "\"stress_total\":" + String(stressTestTotal) + ",";
+  json += "\"sim_enabled\":" + String(simEnabled ? "true" : "false") + ",";
+  json += "\"sim_apn\":\"" + escapeJson(String(simApn)) + "\",";
+  json += "\"sim_relay_url\":\"" + escapeJson(String(simRelayUrl)) + "\",";
+  json += "\"sim_ready\":" + String(simModemReady ? "true" : "false") + ",";
+  json += "\"sim_csq\":" + String(simSignalCsq) + ",";
+  json += "\"cloud_transport\":\"" + activeCloudTransport + "\",";
   json += "\"keepalive_enabled\":" + String(keepAliveEnabled ? "true" : "false");
   json += "}";
 
@@ -2973,6 +2980,8 @@ void sendCloudEvent(const char* eventType, const char* cardUid) {
     if (httpCode >= 200 && httpCode < 300) {
       lastCloudStatus = "OK";
       cloudLogCount = 0;
+      wifiCloudFailures = 0;
+      activeCloudTransport = "WIFI";
       Serial.printf_P(PSTR("[CLOUD] Event '%s' accepted by Cloud (HTTP %d)\n"), eventType, httpCode);
       if (strcmp(eventType, "button_press") == 0 || strcmp(eventType, "rack_unlock") == 0) {
         adrenalineSyncPending = false;
@@ -2981,6 +2990,7 @@ void sendCloudEvent(const char* eventType, const char* cardUid) {
       Serial.printf_P(PSTR("[CLOUD-RESPONSE] (%d bytes): %s\n"), response.length(), response.c_str());
       processCloudSyncResponse(response);
     } else {
+      wifiCloudFailures++;
       lastCloudStatus = "ERR_" + String(httpCode);
       appendDeviceLog("ERR", "CLOUD", String(eventType) + " HTTP " + String(httpCode) + " (" + http.errorToString(httpCode) + ") Heap=" + String(ESP.getFreeHeap()) + "B");
       Serial.printf_P(PSTR("[CLOUD] Event failed (HTTP %d): %s\n"), httpCode, http.errorToString(httpCode).c_str());
@@ -2996,6 +3006,101 @@ void sendCloudEvent(const char* eventType, const char* cardUid) {
   }
 
   lastCloudSyncAttempt = millis();
+}
+
+// ==================== SIM800L CELLULAR FAILOVER SYNC & API ====================
+void sendSimFailoverSync() {
+  if (!simEnabled || strlen(simRelayUrl) < 10) return;
+  lastSimSyncAttempt = millis();
+
+  String payload;
+  payload.reserve(640);
+  bool sendingBatch = (offlineQueueCount > 0);
+  int batchLimit = (offlineQueueCount > 4) ? 4 : offlineQueueCount;
+
+  if (sendingBatch) {
+    payload = "{\"device_id\":\"" + String(deviceId) + "\",\"serial_number\":\"" + String(deviceSerial) + "\",\"claim_pin\":\"" + String(claimPinStr) + "\",\"batch\":[";
+    for (int i = 0; i < batchLimit; i++) {
+      if (i > 0) payload += ",";
+      payload += "{\"event\":\"" + String(offlineQueue[i].event) + "\",\"trigger\":\"" + String(offlineQueue[i].trigger) + "\"";
+      if (strlen(offlineQueue[i].cardUid) > 0) {
+        payload += ",\"card_uid\":\"" + String(offlineQueue[i].cardUid) + "\"";
+        if (strlen(offlineQueue[i].staffName) > 0) {
+          payload += ",\"staff_name\":\"" + escapeJson(offlineQueue[i].staffName) + "\",\"staff_id\":\"" + escapeJson(offlineQueue[i].staffId) + "\"";
+        }
+      }
+      payload += ",\"date\":\"" + String(offlineQueue[i].date) + "\",\"time\":\"" + String(offlineQueue[i].time) + "\"";
+      if (strlen(offlineQueue[i].clientEventId) > 0) {
+        payload += ",\"client_event_id\":\"" + String(offlineQueue[i].clientEventId) + "\"";
+      }
+      payload += "}";
+    }
+    payload += "],";
+  } else {
+    payload = "{\"device_id\":\"" + String(deviceId) + "\",\"serial_number\":\"" + String(deviceSerial) + "\",\"claim_pin\":\"" + String(claimPinStr) + "\",\"event\":\"heartbeat\",\"trigger\":\"sim800l\",";
+  }
+
+  payload += "\"transport\":\"sim800l\",\"sim_csq\":" + String(simSignalCsq) + ",";
+  payload += "\"firmware_version\":\"" + String(FIRMWARE_VERSION) + "\",";
+  payload += "\"free_heap\":" + String(ESP.getFreeHeap()) + ",";
+  payload += "\"offline_queue_count\":" + String(offlineQueueCount) + ",";
+  payload += "\"boot_count\":" + String(bootCount) + "}";
+
+  String resp;
+  int code = sim800PostJson(String(simRelayUrl), adrenalineDeviceToken, payload, resp);
+  lastCloudHttpCode = code;
+  if (code >= 200 && code < 300) {
+    activeCloudTransport = "SIM800L";
+    lastCloudStatus = "OK_SIM";
+    adrenalineSyncPending = false;
+    if (sendingBatch) {
+      int remaining = offlineQueueCount - batchLimit;
+      for (int i = 0; i < remaining; i++) offlineQueue[i] = offlineQueue[i + batchLimit];
+      offlineQueueCount = remaining;
+      saveOfflineQueue();
+    }
+    appendDeviceLog("INFO", "SIM800L", "Failover sync OK (HTTP " + String(code) + ", CSQ=" + String(simSignalCsq) + ")");
+    if (resp.length() > 2) processCloudSyncResponse(resp);
+  } else {
+    lastCloudStatus = "SIM_ERR_" + String(code);
+    appendDeviceLog("ERR", "SIM800L", "Failover sync failed (code=" + String(code) + ", CSQ=" + String(simSignalCsq) + ")");
+  }
+}
+
+void handleSimConfig() {
+  if (server.hasArg("enabled")) {
+    String en = server.arg("enabled");
+    simEnabled = (en == "1" || en == "true" || en == "on");
+  }
+  if (server.hasArg("apn")) {
+    String a = server.arg("apn");
+    a.trim();
+    if (a.length() > 0) a.toCharArray(simApn, sizeof(simApn));
+  }
+  if (server.hasArg("relay_url")) {
+    String r = server.arg("relay_url");
+    r.trim();
+    r.toCharArray(simRelayUrl, sizeof(simRelayUrl));
+  }
+  saveSimConfig();
+  if (simEnabled) initSim800Serial();
+  appendDeviceLog("INFO", "SIM800L", "Config saved: enabled=" + String(simEnabled ? 1 : 0) + " apn=" + String(simApn));
+  server.send(200, "application/json", "{\"status\":\"ok\",\"sim_enabled\":" + String(simEnabled ? "true" : "false") + ",\"sim_apn\":\"" + escapeJson(String(simApn)) + "\",\"sim_relay_url\":\"" + escapeJson(String(simRelayUrl)) + "\"}");
+}
+
+void handleSimTest() {
+  initSim800Serial();
+  bool ok = sim800ProbeModem();
+  int httpCode = 0;
+  if (ok && strlen(simRelayUrl) >= 10 && server.arg("sync") == "1") {
+    String resp;
+    String payload = "{\"device_id\":\"" + String(deviceId) + "\",\"serial_number\":\"" + String(deviceSerial) + "\",\"event\":\"heartbeat\",\"trigger\":\"sim800l_test\",\"sim_csq\":" + String(simSignalCsq) + "}";
+    httpCode = sim800PostJson(String(simRelayUrl), adrenalineDeviceToken, payload, resp);
+    if (httpCode >= 200 && httpCode < 300 && resp.length() > 2) processCloudSyncResponse(resp);
+  }
+  String out = "{\"status\":\"" + String(ok ? "ok" : "error") + "\",\"sim_ready\":" + String(ok ? "true" : "false") +
+               ",\"sim_csq\":" + String(simSignalCsq) + ",\"http_code\":" + String(httpCode) + "}";
+  server.send(200, "application/json", out);
 }
 
 // ==================== SETUP ====================
@@ -3048,6 +3153,8 @@ void setup() {
   loadCredentials();
   loadServoAngles();
   loadServoHoldTime();
+  loadSimConfig();
+  initSim800Serial();
 
   // 2. Initialize MG996R Servo on D8 (Set saved starting/locked angle gently then detach cleanly)
   attachServoClean(servoStartAngle);
@@ -3276,6 +3383,14 @@ void setup() {
     if (!requireAuth()) return;
     handleKeepAlive();
   });
+  server.on("/api/sim/config", HTTP_POST, []() {
+    if (!requireAuth()) return;
+    handleSimConfig();
+  });
+  server.on("/api/sim/test", HTTP_POST, []() {
+    if (!requireAuth()) return;
+    handleSimTest();
+  });
 
   // Login / Logout routes (public)
   server.on("/login", HTTP_GET, handleLoginPage);
@@ -3335,21 +3450,34 @@ void loop() {
   // Multi-Network Automatic Reconnect & Background Beacon Detection (Zero Reboots)
   updateWiFiReconnect();
 
-  // Periodic heartbeat sync with Adrenaline Cloud (or batch flush if offline events were queued)
+  // Periodic heartbeat sync with Adrenaline Cloud (Wi-Fi primary, automatic SIM800L GPRS failover)
   // Guarded by servoState == SERVO_IDLE_DETACHED + 800ms post-detach cap recharge window
-  if (WiFi.status() == WL_CONNECTED && lastWiFiConnectedStatus && servoState == SERVO_IDLE_DETACHED && (millis() - lastServoDetachMs >= SERVO_POST_DETACH_MS)) {
-    if (offlineQueueCount > 0) {
-      if (millis() - lastCloudSyncAttempt > 5000) {
-        flushOfflineQueue();
+  if (servoState == SERVO_IDLE_DETACHED && (millis() - lastServoDetachMs >= SERVO_POST_DETACH_MS)) {
+    bool wifiOk = (WiFi.status() == WL_CONNECTED && lastWiFiConnectedStatus);
+    if (wifiOk && wifiCloudFailures < 2) {
+      if (offlineQueueCount > 0) {
+        if (millis() - lastCloudSyncAttempt > 5000) flushOfflineQueue();
+      } else if (adrenalineSyncPending) {
+        if (millis() - lastCloudSyncAttempt > 5000) sendCloudEvent("button_press", lastScannedUid == "None" ? "" : lastScannedUid.c_str());
+      } else if (millis() - lastCloudSyncAttempt > CLOUD_HEARTBEAT_INTERVAL) {
+        sendCloudEvent("heartbeat");
       }
-    } else if (adrenalineSyncPending) {
-      if (millis() - lastCloudSyncAttempt > 5000) {
-        sendCloudEvent("button_press", lastScannedUid == "None" ? "" : lastScannedUid.c_str());
+      performCloudOtaIfPending();
+    } else if (simEnabled && strlen(simRelayUrl) >= 10) {
+      unsigned long simGap = (offlineQueueCount > 0 || adrenalineSyncPending) ? 8000UL : 20000UL;
+      if (millis() - lastSimSyncAttempt >= simGap) {
+        sendSimFailoverSync();
       }
-    } else if (millis() - lastCloudSyncAttempt > CLOUD_HEARTBEAT_INTERVAL) {
-      sendCloudEvent("heartbeat");
+      if (wifiOk && (millis() - lastCloudSyncAttempt > 45000UL)) {
+        wifiCloudFailures = 0;
+      }
+    } else if (wifiOk) {
+      if (millis() - lastCloudSyncAttempt > 10000UL) {
+        wifiCloudFailures = 0;
+      }
+    } else {
+      activeCloudTransport = "OFFLINE";
     }
-    performCloudOtaIfPending();
   }
 
   // Idle low-heap recovery (all state is persisted in EEPROM/LittleFS)

@@ -264,10 +264,10 @@ export async function POST(req: NextRequest) {
     const { action } = body;
 
     if (action === "arm_card_writer") {
-      const { deviceId, staffName, staffId, role } = body;
+      const { deviceId, staffName, staffId, role, assignedTables } = body;
       if (!deviceId || !staffName || !staffId) {
         return NextResponse.json(
-          { ok: false, error: "Device, Staff Name, and Staff ID are required." },
+          { ok: false, error: "Reader table, Staff Name, and Staff ID are required." },
           { status: 400 }
         );
       }
@@ -275,10 +275,15 @@ export async function POST(req: NextRequest) {
       const table = await TableDevice.findOne({ deviceId, ownerId });
       if (!table) {
         return NextResponse.json(
-          { ok: false, error: "Table node not found or not owned by your account." },
+          { ok: false, error: "Table not found or not owned by your account." },
           { status: 404 }
         );
       }
+
+      const cleanAssignedTables =
+        Array.isArray(assignedTables) && assignedTables.length > 0
+          ? assignedTables
+          : ["*"];
 
       await TableDevice.updateOne(
         { deviceId, ownerId },
@@ -288,14 +293,38 @@ export async function POST(req: NextRequest) {
             "rfidWriteCmd.staffName": staffName.trim(),
             "rfidWriteCmd.staffId": staffId.trim().toUpperCase(),
             "rfidWriteCmd.role": role || "staff",
+            "rfidWriteCmd.assignedTables": cleanAssignedTables,
             "rfidWriteCmd.armedAt": new Date(),
           },
         }
       );
 
+      const scopeText = cleanAssignedTables.includes("*")
+        ? "all tables"
+        : `${cleanAssignedTables.length} selected table${cleanAssignedTables.length === 1 ? "" : "s"}`;
+
       return NextResponse.json({
         ok: true,
-        message: `RFID Reader on ${table.name} is now armed for ${staffName}. Tap blank card on table pod within 60 seconds.`,
+        message: `Reader on ${table.name} armed for ${staffName} (${scopeText}). Tap a blank card within 60 seconds.`,
+      });
+    }
+
+    if (action === "update_card_tables") {
+      const { cardUid, assignedTables } = body;
+      if (!cardUid || !Array.isArray(assignedTables) || assignedTables.length === 0) {
+        return NextResponse.json(
+          { ok: false, error: "Card UID and at least one table (or All Tables) are required." },
+          { status: 400 }
+        );
+      }
+      const normalizedUid = String(cardUid).toUpperCase().trim();
+      await AuthorizedCard.updateOne(
+        { cardUid: normalizedUid, ownerId },
+        { $set: { assignedTables } }
+      );
+      return NextResponse.json({
+        ok: true,
+        message: "Updated card table access.",
       });
     }
 

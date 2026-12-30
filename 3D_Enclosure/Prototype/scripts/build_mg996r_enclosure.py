@@ -3,28 +3,30 @@ import FreeCAD  # type: ignore[import-not-found]
 import Part  # type: ignore[import-not-found]
 import MeshPart  # type: ignore[import-not-found]
 
-OUT_DIR = "/Users/user/Documents/Projects/arduino/snookeropener/3D_Enclosure/Prototype"
+OUT_DIR = "/Users/user/Documents/Projects/arduino/snookeropener/3D_Enclosure/Prototype/stl"
 os.makedirs(OUT_DIR, exist_ok=True)
 
 
 def build_mg996r_enclosure():
     """
-    Compact, Low-Filament, Rib-Reinforced MG996R Servo + ESP32 Controller Enclosure.
-    Cuts ~60% filament compared to the bulky solid-block version while transferring
-    MG996R pull torque directly from the servo sleeve -> gussets -> top cabinet ears.
+    Compact, Low-Filament, Easy-Drop-In MG996R Servo + ESP32 Controller Enclosure.
+    Redesigned with generous PETG clearance and full-height vertical cable relief
+    channels on BOTH ends of the servo pocket so the MG996R + its protruding rubber
+    cable boot drop straight in effortlessly with ZERO cable pinching or damage!
 
-    Coordinate system (when mounted upright against the cabinet wall):
-      X: Width  = 74 mm (0..74)   [MG996R pocket centered top, ESP32 DevKit below]
-      Y: Depth  = 32 mm (0..32)   [Back wall at Y=0, Open front + slim lid at Y=32]
+    Coordinate system (mounted upright against cabinet wall):
+      X: Width  = 78 mm (0..78)   [MG996R pocket centered top, ESP32 DevKit below]
+      Y: Depth  = 35 mm (0..35)   [Back wall at Y=0, Open front + slim lid at Y=35]
       Z: Height = 70 mm (0..70)   [Bottom at Z=0, Top deck with drop-in MG996R pocket at Z=70]
 
-    Exact MG996R Datasheet Dimensions:
-      - Body: 40.3 x 20.0 mm   -> Pocket = 41.0 x 20.6 mm (+0.6-0.7mm PETG clearance)
-      - Flange overall: 53.6mm -> Recessed flange seat = 54.4 x 21.2 mm
-      - Depth below flange: 26.6mm -> Pocket depth = 28.0 mm (+1.4mm bottom clearance)
-      - 4x M3 Mounting holes: 48.5 mm x 10.0 mm center-to-center
+    Generous PETG MG996R Allowances (datasheet: body 40.0x20.2, flange 54.0, boot +5.5mm):
+      - Body pocket:   42.2 x 21.8 mm  (+1.1mm/side X, +0.8mm/side Y -> effortless drop-in!)
+      - Flange seat:   55.6 x 22.4 mm  (+0.8mm/side X, +1.1mm/side Y)
+      - Pocket floor:  OPEN-BOTTOM sleeve (servo hangs cleanly by 4x M3 flange screws, zero cable crush)
+      - Cable channel: Full-height 5.8mm W x 7.5mm D vertical drop-in slot on BOTH ends
+                       widening to 12mm W below the M3 screw bosses!
     """
-    W, D, H = 74.0, 34.0, 70.0
+    W, D, H = 78.0, 35.0, 70.0
     WALL = 2.2
     BACK_WALL = 2.6
 
@@ -40,30 +42,28 @@ def build_mg996r_enclosure():
     )
     base = base.cut(cavity)
 
-    # 3. Thin-Walled, Rib-Reinforced MG996R Servo Pocket (NOT a heavy solid brick!)
-    # Centered at X = 35.0, Y = 14.8 (sits close to back wall Y=0 for minimal lever arm!)
-    sx, sy = 35.0, 14.8
-    pocket_x = 41.0
-    pocket_y = 20.6
-    pocket_depth = 28.0
-    flange_x = 54.4
-    flange_y = 21.2
+    # 3. Easy-Drop-In, Rib-Reinforced, Open-Bottom MG996R Servo Pocket
+    sx, sy = W / 2.0, 15.8  # Centered at X=39.0, Y=15.8
+    pocket_x = 42.2         # 40.0..40.5 body + generous PETG drop-in allowance
+    pocket_y = 21.8         # 20.2 body + generous PETG drop-in allowance
+    flange_x = 55.6         # 54.0 flange + 1.6mm total clearance
+    flange_y = 22.4
     flange_seat_depth = 2.6
     sleeve_t = 2.6
+    sleeve_h = 28.0         # Open-bottom sleeve (no bottom floor to crush cables!)
 
-    # 3A. Thin-walled outer sleeve wrapping the MG996R body (only 2.6mm thick!)
-    sleeve_w = pocket_x + 2 * sleeve_t   # 46.2 mm
-    sleeve_d = pocket_y + 2 * sleeve_t   # 25.8 mm
-    sleeve_h = pocket_depth + flange_seat_depth + 2.2  # 32.8 mm
+    # 3A. Thin-walled outer sleeve wrapping the MG996R body
+    sleeve_w = pocket_x + 2 * sleeve_t   # 47.4 mm
+    sleeve_d = pocket_y + 2 * sleeve_t   # 27.0 mm
     servo_sleeve = Part.makeBox(
         sleeve_w, sleeve_d, sleeve_h,
         FreeCAD.Vector(sx - sleeve_w / 2.0, sy - sleeve_d / 2.0, H - sleeve_h)
     )
     base = base.fuse(servo_sleeve)
 
-    # 3B. Targeted M3 Flange Screw Bosses (11mm deep solid meat ONLY under the 2 servo mounting ears!)
-    boss_ear_w = 10.0
-    boss_ear_d = 21.2 + 2 * sleeve_t  # 26.4 mm
+    # 3B. Targeted M3 Flange Screw Bosses (12mm deep solid meat ONLY under the 2 servo mounting ears)
+    boss_ear_w = 10.5
+    boss_ear_d = flange_y + 2 * sleeve_t  # 27.6 mm
     boss_ear_h = 12.0
     for side in (-1, 1):
         bx = sx + side * (pocket_x / 2.0 + boss_ear_w / 2.0 - 0.5) - boss_ear_w / 2.0
@@ -73,12 +73,12 @@ def build_mg996r_enclosure():
         )
         base = base.fuse(ear_boss)
 
-    # 3C. 2x Structural Load-Transfer Gusset Ribs tying the servo sleeve & flange bosses to back wall
+    # 3C. 2x Structural Load-Transfer Gusset Ribs tying the servo sleeve to the back wall
     for side in (-1, 1):
-        gx = sx + side * (pocket_x / 2.0 + 3.0) - 1.3
+        gx = sx + side * (pocket_x / 2.0 + 3.2) - 1.3
         gusset = Part.makeBox(
-            2.6, sy - pocket_y / 2.0 + 4.0, 18.0,
-            FreeCAD.Vector(gx, BACK_WALL - 0.5, H - 28.0)
+            2.6, sy - pocket_y / 2.0 + 4.0, 16.0,
+            FreeCAD.Vector(gx, BACK_WALL - 0.5, H - 26.0)
         )
         base = base.fuse(gusset)
 
@@ -89,26 +89,39 @@ def build_mg996r_enclosure():
     )
     base = base.cut(flange_cut)
 
-    # 3E. Cut vertical MG996R body drop-in pocket
+    # 3E. Cut OPEN-BOTTOM vertical MG996R body drop-in pocket (goes completely through sleeve!)
     body_cut = Part.makeBox(
-        pocket_x, pocket_y, pocket_depth + flange_seat_depth + 1.0,
-        FreeCAD.Vector(sx - pocket_x / 2.0, sy - pocket_y / 2.0, H - flange_seat_depth - pocket_depth)
+        pocket_x, pocket_y, sleeve_h + 4.0,
+        FreeCAD.Vector(sx - pocket_x / 2.0, sy - pocket_y / 2.0, H - sleeve_h - 2.0)
     )
     base = base.cut(body_cut)
 
-    # 3F. Open-front servo wire exit relief slot (lets pre-soldered MG996R wires drop straight in!)
-    wire_slot = Part.makeBox(
-        10.0, D - (sy - 4.0) + 2.0, 9.0,
-        FreeCAD.Vector(sx + pocket_x / 2.0 - 2.0, sy - 4.0, H - flange_seat_depth - pocket_depth + 1.0)
-    )
-    base = base.cut(wire_slot)
+    # 3F. FULL-HEIGHT VERTICAL CABLE RELIEF CHANNELS ON BOTH ENDS (-X and +X)!
+    # Lets the MG996R's protruding bottom rubber cable boot (~5.0mm W x 5.5mm deep) drop straight
+    # down from the top flange through the open bottom with ZERO bending or pinching!
+    for side in (-1, 1):
+        # Upper narrow slot (5.8mm W x 8.0mm deep) cleanly between the 2 M3 screw holes (spaced 10mm)
+        slot_x = (sx + pocket_x / 2.0 - 1.0) if side == 1 else (sx - pocket_x / 2.0 - 7.0)
+        upper_cable_ch = Part.makeBox(
+            8.0, 5.8, sleeve_h + 4.0,
+            FreeCAD.Vector(slot_x, sy - 2.9, H - sleeve_h - 2.0)
+        )
+        base = base.cut(upper_cable_ch)
+
+        # Lower wide open-front relief below the M3 bosses (Z = H - sleeve_h - 2 .. H - 12.5)
+        # Allows pre-soldered MG996R cable + connector to pass freely into the ESP32 bay!
+        lower_cable_ch = Part.makeBox(
+            10.0, D - (sy - 6.0) + 2.0, sleeve_h - 10.5,
+            FreeCAD.Vector(slot_x - (1.0 if side == -1 else 0.0), sy - 6.0, H - sleeve_h - 2.0)
+        )
+        base = base.cut(lower_cable_ch)
 
     # 3G. Cut 4 x M3 Servo Mounting Screw Pilot Holes (48.5mm x 10.0mm spacing, 10mm deep)
     for dx in (-48.5 / 2.0, 48.5 / 2.0):
         for dy in (-10.0 / 2.0, 10.0 / 2.0):
             shole = Part.makeCylinder(
-                1.5, 12.0,
-                FreeCAD.Vector(sx + dx, sy + dy, H - flange_seat_depth - 10.0),
+                1.5, 11.5,
+                FreeCAD.Vector(sx + dx, sy + dy, H - flange_seat_depth - 9.5),
                 FreeCAD.Vector(0, 0, 1)
             )
             base = base.cut(shole)
@@ -135,7 +148,7 @@ def build_mg996r_enclosure():
         )
         base = base.cut(b_hole)
 
-    # 5. 4 x Compact External Cabinet Mounting Ears (Top pair right beside MG996R load zone!)
+    # 5. 4 x Compact External Cabinet Mounting Ears (Top pair right beside MG996R load zone)
     ear_w = 11.0
     ear_h = 13.0
     ear_t = 4.0
@@ -148,31 +161,27 @@ def build_mg996r_enclosure():
             wh = Part.makeCylinder(2.1, ear_t + 4.0, FreeCAD.Vector(hx, -2.0, hz), FreeCAD.Vector(0, 1, 0))
             base = base.cut(wh)
 
-    # 6. Open-Front Drop-In Cable U-Slots (no desoldering needed! Wires drop straight in from +Y front
-    #    and the front lid closes completely flat over the slot!)
-    # 6A. Bottom open-front U-slot (X = 42..62mm, Y = 12..D+2mm) for RFID harness + 5V power
-    cable_exit_bottom = Part.makeBox(20.0, D - 10.0, 6.0, FreeCAD.Vector(42.0, 12.0, -1.0))
+    # 6. Open-Front Drop-In Cable U-Slots (no desoldering needed!)
+    cable_exit_bottom = Part.makeBox(20.0, D - 10.0, 6.0, FreeCAD.Vector(44.0, 12.0, -1.0))
     base = base.cut(cable_exit_bottom)
-    # 6B. Left-wall open-front U-slot (Z = 22..38mm, between the two left mounting ears) for side cable entry
     cable_exit_left = Part.makeBox(WALL + 4.0, D - 14.0, 16.0, FreeCAD.Vector(-2.0, 16.0, 22.0))
     base = base.cut(cable_exit_left)
 
     # 7. INTEGRATED ESP32 DEVKIT MOUNTING CRADLE (Lower Chamber: Z=4..36)
-    # Fits 30-pin (51.5 x 28mm) and 38-pin (55 x 28mm) ESP32 DevKit boards!
-    esp_cx = 40.0       # Positioned so right edge USB aligns cleanly with right wall X=74
-    esp_cz = 19.5       # Safely below MG996R pocket (which ends at Z=37.2)
+    esp_cx = 44.0       # Positioned so right edge USB aligns cleanly with right wall X=78
+    esp_cz = 19.5       # Safely below MG996R open-bottom sleeve (which ends at Z=42.0)
     esp_standoff_h = 5.5
     esp_pcb_l = 55.6
     esp_pcb_w = 28.6
 
-    # Back-wall weight-relief & cooling cutout centered behind ESP32 (keeps upper servo zone 100% solid)
+    # Back-wall weight-relief & cooling cutout centered behind ESP32
     back_vent = Part.makeBox(
         34.0, BACK_WALL + 4.0, 14.0,
         FreeCAD.Vector(esp_cx - 17.0, -2.0, esp_cz - 7.0)
     )
     base = base.cut(back_vent)
 
-    # 4 x M2.5 Standoff Pillars (standard 49.0 x 23.0 mm ESP32 hole pattern)
+    # 4 x M2.5 Standoff Pillars (49.0 x 23.0 mm ESP32 hole pattern)
     for dx in (-49.0 / 2.0, 49.0 / 2.0):
         for dz in (-23.0 / 2.0, 23.0 / 2.0):
             pillar = Part.makeCylinder(
@@ -212,8 +221,8 @@ def build_mg996r_enclosure():
     )
     base = base.cut(usb_cut)
 
-    # 8. Slim Ventilated Front Lid (2.0mm thick, exported flat on XY)
-    lid_t = 2.0
+    # 8. Slim Ventilated Front Lid (2.2mm thick for crisp 0.85mm branding, exported flat on XY)
+    lid_t = 2.2
     lid = Part.makeBox(W, H, lid_t, FreeCAD.Vector(0, 0, 0))
     lip = Part.makeBox(
         W - 2 * WALL - 0.7,
@@ -238,7 +247,7 @@ def build_mg996r_enclosure():
 
     # 4 x Ventilation Louver Slots over lower ESP32 chamber
     for i in range(4):
-        slot = Part.makeBox(36.0, 2.4, lid_t + 4.0, FreeCAD.Vector((W - 36.0) / 2.0, 12.0 + i * 5.2, -1.0))
+        slot = Part.makeBox(38.0, 2.4, lid_t + 4.0, FreeCAD.Vector((W - 38.0) / 2.0, 12.0 + i * 5.2, -1.0))
         lid = lid.cut(slot)
 
     return base, lid

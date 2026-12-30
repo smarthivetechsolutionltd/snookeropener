@@ -27,6 +27,7 @@ import {
   Layers,
 } from "lucide-react";
 import type { ZoneSummary } from "@/components/ZoneSwitcher";
+import { HoldToConfirmButton, normalizePhoneNumber } from "@/components/ui/MotionPrimitives";
 
 interface Profile {
   name: string;
@@ -279,8 +280,8 @@ export function SettingsPanel({ zones, selectedZone, onZonesChanged, onViewZone,
                     type="tel"
                     inputMode="tel"
                     value={phoneNumber}
-                    onChange={(e) => setPhoneNumber(e.target.value)}
-                    placeholder="+234..."
+                    onChange={(e) => setPhoneNumber(normalizePhoneNumber(e.target.value).value)}
+                    placeholder="+234 801 234 5678"
                     autoComplete="tel"
                     className={inputClass}
                   />
@@ -306,10 +307,11 @@ export function SettingsPanel({ zones, selectedZone, onZonesChanged, onViewZone,
               <button
                 type="submit"
                 disabled={!profileDirty || profileBusy}
-                className="flex items-center justify-center gap-2 py-2.5 px-4 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-xs font-bold text-white shadow-md shadow-emerald-950/60 transition-all disabled:opacity-40 disabled:cursor-not-allowed"
+                title={!profileDirty ? "Edit a field above to enable saving" : "Save profile changes"}
+                className="min-h-[42px] flex items-center justify-center gap-2 py-2.5 px-4 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-xs font-bold text-white shadow-md shadow-emerald-950/60 transition-all disabled:opacity-40 disabled:cursor-not-allowed"
               >
                 {profileBusy ? <Loader2 className="w-4 h-4 animate-spin" /> : <Save className="w-4 h-4" />}
-                <span>Save Profile</span>
+                <span>{profileDirty ? "Save Profile" : "Up to Date"}</span>
               </button>
             </div>
           </form>
@@ -517,15 +519,17 @@ export function SettingsPanel({ zones, selectedZone, onZonesChanged, onViewZone,
                           >
                             Cancel
                           </button>
-                          <button
-                            type="button"
-                            disabled={busy || (z.tableCount > 0 && !moveTo)}
-                            onClick={() => handleDelete(z)}
-                            className="flex-1 sm:flex-none flex items-center justify-center gap-1.5 px-3 py-1.5 rounded-lg bg-rose-600 hover:bg-rose-500 text-[11px] font-semibold text-white disabled:opacity-50"
-                          >
-                            {busy ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Trash2 className="w-3.5 h-3.5" />}
-                            <span>Delete Zone</span>
-                          </button>
+                          <HoldToConfirmButton
+                            onConfirm={() => handleDelete(z)}
+                            label="Hold to Delete"
+                            holdingLabel="Deleting..."
+                            doneLabel="Deleted"
+                            disabled={Boolean(busy) || (z.tableCount > 0 && !moveTo)}
+                            disabledReason={z.tableCount > 0 && !moveTo ? "Select a destination zone first" : undefined}
+                            icon={<Trash2 className="w-3.5 h-3.5" />}
+                            compact
+                            className="flex-1 sm:flex-none"
+                          />
                         </div>
                       </div>
                     </div>
