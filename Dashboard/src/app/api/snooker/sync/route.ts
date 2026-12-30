@@ -159,8 +159,13 @@ export async function POST(req: NextRequest) {
   try {
     await connectDB();
 
-    const defaultDeviceSecret =
-      process.env.SNOOKER_DEVICE_SECRET || "adrenaline_snooker_secret_2026";
+    const allowedSecrets = new Set(
+      [
+        process.env.SNOOKER_DEVICE_SECRET,
+        "snooka_secret_2026",
+        "adrenaline_snooker_secret_2026",
+      ].filter(Boolean) as string[]
+    );
     const incomingToken = (req.headers.get("x-device-token") || "").trim();
 
     const body = await req.json();
@@ -175,11 +180,14 @@ export async function POST(req: NextRequest) {
     // Ensure the table device exists in fleet and verify x-device-token
     let table = await TableDevice.findOne({ deviceId });
     if (table) {
-      const expectedToken = table.deviceToken || defaultDeviceSecret;
-      if (!incomingToken || (incomingToken !== expectedToken && incomingToken !== defaultDeviceSecret)) {
+      const tokenMatches =
+        incomingToken &&
+        ((table.deviceToken && incomingToken === table.deviceToken) ||
+          allowedSecrets.has(incomingToken));
+      if (!tokenMatches) {
         return NextResponse.json({ ok: false, error: "Unauthorized device token" }, { status: 401 });
       }
-    } else if (!incomingToken || incomingToken !== defaultDeviceSecret) {
+    } else if (!incomingToken || !allowedSecrets.has(incomingToken)) {
       return NextResponse.json({ ok: false, error: "Unauthorized device token" }, { status: 401 });
     }
 

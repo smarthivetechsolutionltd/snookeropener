@@ -108,7 +108,7 @@ void saveAuthorizedCards();
 #define ADDR_FLAG         132  // 1 byte
 #define INIT_FLAG         0xB1 // Migration flag for expanded credential schema
 #define ADDR_KEEPALIVE    470  // 1 byte (1 = enabled, 0 = disabled)
-#define ADDR_DEVICE_ID    472  // 32 bytes (Adrenaline cloud table binding, e.g. "snooker_table_1")
+#define ADDR_DEVICE_ID    472  // 32 bytes (Snooka cloud table binding, e.g. "snooker_table_1")
 
 // Persisted Servo Calibration Angles (510..512) - Survives reboots
 #define ADDR_SERVO_FLAG   510 // 1 byte
@@ -271,7 +271,7 @@ MFRC522 mfrc522(RC522_SS_PIN, RC522_RST_PIN);
 byte rc522FirmwareVersion = 0x00;
 bool rfidWritePending = false;
 unsigned long rfidWriteArmTime = 0;
-const unsigned long RFID_WRITE_TIMEOUT_MS = 65000; // 65s window to match Adrenaline Cloud arming duration
+const unsigned long RFID_WRITE_TIMEOUT_MS = 65000; // 65s window to match Snooka Cloud arming duration
 char pendingStaffName[17] = "";
 char pendingStaffId[17] = "";
 String rfidWriteStatus = "IDLE";
@@ -364,13 +364,13 @@ bool keepAliveEnabled = false;
 
 // ==================== SNOOKAHUB CLOUD SYNC CONFIGURATION ====================
 // Production endpoint on SnookaHub.com (or LAN IP for local dev)
-char adrenalineCloudUrl[160] = "https://snookahub.onrender.com/api/snooker/sync";
-// char adrenalineCloudUrl[160] = "http://192.168.5.6:3000/api/snooker/sync";
+char snookaCloudUrl[160] = "https://snookahub.onrender.com/api/snooker/sync";
+// char snookaCloudUrl[160] = "http://192.168.5.6:3000/api/snooker/sync";
 
-const char* adrenalineDeviceToken = "adrenaline_snooker_secret_2026";
-bool adrenalineSyncPending = false;
+const char* snookaDeviceToken = "snooka_secret_2026";
+bool snookaSyncPending = false;
 unsigned long lastCloudSyncAttempt = 0;
-const unsigned long CLOUD_HEARTBEAT_INTERVAL = 8000; // 8s heartbeat interval (responsive for rapid Adrenaline cloud card arming)
+const unsigned long CLOUD_HEARTBEAT_INTERVAL = 8000; // 8s heartbeat interval (responsive for rapid Snooka cloud card arming)
 
 // Anti-jiggle / double-trigger refractory lockout
 unsigned long lastRackTriggerTime = 0;
@@ -1767,7 +1767,7 @@ void updateRfidWriteCmdFromJson(const String& json) {
         rfidWriteStatus = "WAITING_FOR_CARD";
         rfidWriteMessage = "Cloud armed reader for " + name + " (" + id + ")";
         Serial.printf("\n==================================================\n");
-        Serial.printf("[CLOUD-RFID] >>> READER ARMED BY ADRENALINE CLOUD! <<<\n");
+        Serial.printf("[CLOUD-RFID] >>> READER ARMED BY SNOOKA CLOUD! <<<\n");
         Serial.printf("             Staff: %s | ID: %s\n", pendingStaffName, pendingStaffId);
         Serial.printf("             Tap physical card on reader now!\n");
         Serial.printf("==================================================\n\n");
@@ -2362,7 +2362,7 @@ void appendDeviceLog(const char* level, const char* tag, const String& msg) {
   char curDate[11], curTime[9];
   getCurrentDateTime(curDate, sizeof(curDate), curTime, sizeof(curTime));
   String lineNoNl = "[" + String(curDate) + " " + String(curTime) + "] [B#" + String(bootCount) + "] [" + String(level) + "] [" + String(tag) + "] " + msg;
-  // Queue compact copy for remote Adrenaline Cloud Diagnostics stream
+  // Queue compact copy for remote Snooka Cloud Diagnostics stream
   if (cloudLogCount >= MAX_CLOUD_LOG_BUF) {
     for (int i = 0; i < MAX_CLOUD_LOG_BUF - 1; i++) {
       memcpy(cloudLogBuf[i], cloudLogBuf[i + 1], sizeof(cloudLogBuf[i]));
@@ -2859,7 +2859,7 @@ void queueOfflineEvent(const char* eventType, const char* cardUid) {
 void flushOfflineQueue() {
   if (offlineQueueCount == 0 || WiFi.status() != WL_CONNECTED) return;
 
-  String url = String(adrenalineCloudUrl);
+  String url = String(snookaCloudUrl);
   url.trim();
   if (url.length() < 8) return;
 
@@ -2892,7 +2892,7 @@ void flushOfflineQueue() {
     http.setReuse(false);
     http.setFollowRedirects(HTTPC_FORCE_FOLLOW_REDIRECTS);
     http.addHeader("Content-Type", "application/json");
-    http.addHeader("x-device-token", adrenalineDeviceToken);
+    http.addHeader("x-device-token", snookaDeviceToken);
     http.setTimeout(15000); // 15s timeout to accommodate Render cold starts / TLS handshake
 
     int batchLimit = (offlineQueueCount > 4) ? 4 : offlineQueueCount;
@@ -2955,7 +2955,7 @@ void flushOfflineQueue() {
       offlineQueueCount = remaining;
       saveOfflineQueue();
       if (offlineQueueCount == 0) {
-        adrenalineSyncPending = false;
+        snookaSyncPending = false;
       }
       String response = http.getString();
       processCloudSyncResponse(response);
@@ -2975,12 +2975,12 @@ void sendCloudEvent(const char* eventType, const char* cardUid) {
   if (WiFi.status() != WL_CONNECTED) {
     if (strcmp(eventType, "button_press") == 0) {
       queueOfflineEvent(eventType, cardUid);
-      adrenalineSyncPending = true;
+      snookaSyncPending = true;
     }
     return;
   }
 
-  String url = String(adrenalineCloudUrl);
+  String url = String(snookaCloudUrl);
   url.trim();
   if (url.length() < 8) return;
 
@@ -3014,7 +3014,7 @@ void sendCloudEvent(const char* eventType, const char* cardUid) {
     http.setReuse(false);
     http.setFollowRedirects(HTTPC_FORCE_FOLLOW_REDIRECTS);
     http.addHeader("Content-Type", "application/json");
-    http.addHeader("x-device-token", adrenalineDeviceToken);
+    http.addHeader("x-device-token", snookaDeviceToken);
     http.setTimeout(15000); // 15s timeout for Render cold start / TLS handshake
 
     // Pure stateless payload: sends event, trigger source, optional card uid, device id, rssi, and ip
@@ -3063,7 +3063,7 @@ void sendCloudEvent(const char* eventType, const char* cardUid) {
       cloudLogCount = 0;
       Serial.printf("[CLOUD] Event '%s' accepted by Cloud (HTTP %d)\n", eventType, httpCode);
       if (strcmp(eventType, "button_press") == 0 || strcmp(eventType, "rack_unlock") == 0) {
-        adrenalineSyncPending = false;
+        snookaSyncPending = false;
       }
       String response = http.getString();
       Serial.printf("[CLOUD-RESPONSE] (%d bytes): %s\n", response.length(), response.c_str());
@@ -3126,12 +3126,12 @@ void sendSimFailoverSync() {
   payload += "\"boot_count\":" + String(bootCount) + "}";
 
   String resp;
-  int code = sim800PostJson(String(simRelayUrl), adrenalineDeviceToken, payload, resp);
+  int code = sim800PostJson(String(simRelayUrl), snookaDeviceToken, payload, resp);
   lastCloudHttpCode = code;
   if (code >= 200 && code < 300) {
     activeCloudTransport = "SIM800L";
     lastCloudStatus = "OK_SIM";
-    adrenalineSyncPending = false;
+    snookaSyncPending = false;
     if (sendingBatch) {
       int remaining = offlineQueueCount - batchLimit;
       for (int i = 0; i < remaining; i++) offlineQueue[i] = offlineQueue[i + batchLimit];
@@ -3176,7 +3176,7 @@ void handleSimTest() {
   if (ok && strlen(simRelayUrl) >= 10 && server.arg("sync") == "1") {
     String resp;
     String payload = "{\"device_id\":\"" + String(deviceId) + "\",\"serial_number\":\"" + String(deviceSerial) + "\",\"event\":\"heartbeat\",\"trigger\":\"sim800l_test\",\"sim_csq\":" + String(simSignalCsq) + "}";
-    httpCode = sim800PostJson(String(simRelayUrl), adrenalineDeviceToken, payload, resp);
+    httpCode = sim800PostJson(String(simRelayUrl), snookaDeviceToken, payload, resp);
     if (httpCode >= 200 && httpCode < 300 && resp.length() > 2) processCloudSyncResponse(resp);
   }
   String out = "{\"status\":\"" + String(ok ? "ok" : "error") + "\",\"sim_ready\":" + String(ok ? "true" : "false") +
@@ -3561,21 +3561,21 @@ void loop() {
   // Multi-Network Automatic Reconnect & Background Beacon Detection (Zero Reboots)
   updateWiFiReconnect();
 
-  // Periodic heartbeat sync with Adrenaline Cloud (Wi-Fi primary, automatic SIM800L GPRS failover)
+  // Periodic heartbeat sync with Snooka Cloud (Wi-Fi primary, automatic SIM800L GPRS failover)
   // Guarded by servoState == SERVO_IDLE_DETACHED + 800ms post-detach cap recharge window
   if (servoState == SERVO_IDLE_DETACHED && (millis() - lastServoDetachMs >= SERVO_POST_DETACH_MS)) {
     bool wifiOk = (WiFi.status() == WL_CONNECTED && lastWiFiConnectedStatus);
     if (wifiOk && wifiCloudFailures < 2) {
       if (offlineQueueCount > 0) {
         if (millis() - lastCloudSyncAttempt > 5000) flushOfflineQueue();
-      } else if (adrenalineSyncPending) {
+      } else if (snookaSyncPending) {
         if (millis() - lastCloudSyncAttempt > 5000) sendCloudEvent("button_press", lastScannedUid == "None" ? "" : lastScannedUid.c_str());
       } else if (millis() - lastCloudSyncAttempt > CLOUD_HEARTBEAT_INTERVAL) {
         sendCloudEvent("heartbeat");
       }
       performCloudOtaIfPending();
     } else if (simEnabled && strlen(simRelayUrl) >= 10) {
-      unsigned long simGap = (offlineQueueCount > 0 || adrenalineSyncPending) ? 8000UL : 20000UL;
+      unsigned long simGap = (offlineQueueCount > 0 || snookaSyncPending) ? 8000UL : 20000UL;
       if (millis() - lastSimSyncAttempt >= simGap) {
         sendSimFailoverSync();
       }
