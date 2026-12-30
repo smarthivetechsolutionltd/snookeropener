@@ -53,6 +53,7 @@ import {
   UploadCloud,
   Cpu,
   Upload,
+  Pencil,
 } from "lucide-react";
 import { OnboardingModal } from "@/components/OnboardingModal";
 import { ZoneSwitcher, ALL_ZONES } from "@/components/ZoneSwitcher";
@@ -371,11 +372,33 @@ export default function DashboardPage() {
   const [armRole, setArmRole] = useState("staff");
   const [armStatusMsg, setArmStatusMsg] = useState("");
 
-  // Edit Existing Card Table Access Modal State
+  // Edit Existing Staff Card Modal State (Name, ID, Role, Limit, Table Access)
   const [editAccessCard, setEditAccessCard] = useState<CardData | null>(null);
+  const [editCardName, setEditCardName] = useState("");
+  const [editCardStaffId, setEditCardStaffId] = useState("");
+  const [editCardRole, setEditCardRole] = useState<"admin" | "manager" | "staff" | "vip_member">("staff");
+  const [editCardLimit, setEditCardLimit] = useState(200);
   const [editAccessMode, setEditAccessMode] = useState<"all" | "selected">("all");
   const [editAccessTables, setEditAccessTables] = useState<string[]>([]);
   const [editAccessBusy, setEditAccessBusy] = useState(false);
+
+  // Delete Staff Card Confirmation Modal State
+  const [deleteCardTarget, setDeleteCardTarget] = useState<CardData | null>(null);
+
+  const openEditCardModal = (c: CardData) => {
+    const isAll =
+      !c.assignedTables ||
+      c.assignedTables.length === 0 ||
+      c.assignedTables.includes("*") ||
+      c.assignedTables.includes("ALL");
+    setEditAccessCard(c);
+    setEditCardName(c.staffName);
+    setEditCardStaffId(c.staffId);
+    setEditCardRole(c.role || "staff");
+    setEditCardLimit(c.dailyLimit || 200);
+    setEditAccessMode(isAll ? "all" : "selected");
+    setEditAccessTables(isAll ? [] : c.assignedTables);
+  };
 
   const getNextAutoStaffId = () => {
     let maxNum = 0;
@@ -509,18 +532,23 @@ export default function DashboardPage() {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
-          action: "update_card_tables",
+          action: "upsert_card",
           cardUid: editAccessCard.cardUid,
+          staffName: editCardName.trim() || editAccessCard.staffName,
+          staffId: editCardStaffId.trim() || editAccessCard.staffId,
+          role: editCardRole,
+          dailyLimit: Number(editCardLimit) || 200,
+          status: editAccessCard.status,
           assignedTables,
         }),
       });
       const data = await res.json();
       if (data.ok) {
-        showNotification(`Updated table access for ${editAccessCard.staffName}.`);
+        showNotification(`Updated ${editCardName.trim() || editAccessCard.staffName}.`);
         setEditAccessCard(null);
         fetchDashboardData();
       } else {
-        showNotification(data.error || "Failed to update table access.", "error");
+        showNotification(data.error || "Failed to update staff card.", "error");
       }
     } finally {
       setEditAccessBusy(false);
@@ -1057,31 +1085,28 @@ export default function DashboardPage() {
       {/* Main Container */}
       <div className="flex-1 flex flex-col min-w-0">
         {/* Top Navbar */}
-        <header className="sticky top-0 z-30 flex items-center justify-between px-4 sm:px-6 py-3 bg-slate-900/80 backdrop-blur-xl border-b border-slate-800/80 shadow-sm">
-          <div className="flex items-center gap-3">
+        <header className="sticky top-0 z-30 flex items-center justify-between gap-2 px-3.5 sm:px-6 h-14 sm:h-16 bg-slate-900/85 backdrop-blur-xl border-b border-slate-800/80">
+          <div className="flex items-center gap-2.5 min-w-0">
             {/* Mobile Hamburger Button */}
             <button
+              type="button"
               onClick={() => setMobileMenuOpen(!mobileMenuOpen)}
-              className="lg:hidden p-2 rounded-xl bg-slate-800 text-slate-300 hover:text-white border border-slate-700/60"
+              aria-label={mobileMenuOpen ? "Close menu" : "Open menu"}
+              className="lg:hidden w-10 h-10 flex items-center justify-center rounded-xl bg-slate-800/80 text-slate-300 hover:text-white border border-slate-700/60 flex-shrink-0"
             >
               {mobileMenuOpen ? <X className="w-5 h-5" /> : <Menu className="w-5 h-5" />}
             </button>
 
-            {/* Mobile Logo Branding */}
-            <div className="flex items-center gap-2 lg:hidden">
+            {/* Mobile Brand */}
+            <div className="flex items-center gap-2 lg:hidden min-w-0">
               <SnookaLogo size={32} className="rounded-lg flex-shrink-0" />
-              <div className="leading-tight">
-                <span className="font-extrabold text-sm tracking-tight text-white block">
-                  Snooka
-                </span>
-                <span className="text-[10px] text-emerald-400 font-mono block">
-                  snookahub.com
-                </span>
-              </div>
+              <span className="font-bold text-sm tracking-tight text-white truncate">
+                Snooka
+              </span>
             </div>
 
             {/* Desktop Page Title (business & zone already live in the left sidebar) */}
-            <h1 className="hidden lg:block text-sm font-semibold text-white tracking-tight">
+            <h1 className="hidden lg:block text-sm font-semibold text-white tracking-tight truncate">
               {activeTab === "overview"
                 ? "Overview"
                 : activeTab === "tables"
@@ -1094,24 +1119,27 @@ export default function DashboardPage() {
             </h1>
           </div>
 
-          <div className="flex items-center gap-2 sm:gap-2.5">
-            {/* Compact Sync Status */}
+          <div className="flex items-center gap-2 flex-shrink-0">
+            {/* Refresh / Sync Status (compact icon on mobile, full timestamp on sm+) */}
             <button
+              type="button"
               onClick={() => {
                 startTransition(() => {
                   fetchDashboardData();
                 });
               }}
               disabled={isPending}
-              className="flex items-center gap-2 px-3 py-1.5 rounded-xl bg-slate-800/70 hover:bg-slate-800 text-slate-300 hover:text-white text-xs font-medium border border-slate-800 transition-colors"
-              title="Refresh live data"
+              aria-label="Refresh live data"
+              title={`Synced ${lastSyncTime} — tap to refresh`}
+              className="relative w-10 h-10 sm:w-auto sm:h-9 sm:px-3 inline-flex items-center justify-center gap-2 rounded-xl bg-slate-800/70 hover:bg-slate-800 text-slate-300 hover:text-white text-xs font-medium border border-slate-800 transition-colors whitespace-nowrap"
             >
               <RefreshCw
-                className={`w-3.5 h-3.5 ${
+                className={`w-4 h-4 sm:w-3.5 sm:h-3.5 flex-shrink-0 ${
                   isPending ? "animate-spin text-emerald-400" : "text-slate-400"
                 }`}
               />
-              <span className="flex items-center gap-1.5 text-[11px] font-mono">
+              <span className="sm:hidden absolute top-2 right-2 w-1.5 h-1.5 rounded-full bg-emerald-400" />
+              <span className="hidden sm:inline-flex items-center gap-1.5 text-[11px] font-mono whitespace-nowrap">
                 <span className="w-1.5 h-1.5 rounded-full bg-emerald-400" />
                 <span className="hidden md:inline text-slate-400">Synced</span>
                 <span className="text-slate-200">{lastSyncTime}</span>
@@ -1120,6 +1148,7 @@ export default function DashboardPage() {
 
             {/* Quick Add Table Button */}
             <button
+              type="button"
               onClick={() => {
                 setClaimSerial("");
                 setClaimPin("");
@@ -1129,19 +1158,24 @@ export default function DashboardPage() {
                 setClaimMsg(null);
                 setClaimModalOpen(true);
               }}
-              className="hidden sm:flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-slate-800/80 hover:bg-slate-700 text-slate-100 text-xs font-semibold border border-slate-700/80 transition-colors"
+              aria-label="Add Table"
+              title="Add Table"
+              className="w-10 h-10 sm:w-auto sm:h-9 sm:px-3 inline-flex items-center justify-center gap-1.5 rounded-xl bg-slate-800/80 hover:bg-slate-700 text-slate-100 text-xs font-semibold border border-slate-700/80 transition-colors whitespace-nowrap"
             >
-              <Plus className="w-3.5 h-3.5 text-emerald-400" />
-              <span>Add Table</span>
+              <Plus className="w-4 h-4 sm:w-3.5 sm:h-3.5 text-emerald-400 flex-shrink-0" />
+              <span className="hidden sm:inline">Add Table</span>
             </button>
 
             {/* Program Staff Card Button */}
             <button
+              type="button"
               onClick={() => openArmModal()}
-              className="flex items-center gap-1.5 px-3.5 py-1.5 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-semibold transition-colors"
+              aria-label="Program Card"
+              title="Program Card"
+              className="w-10 h-10 sm:w-auto sm:h-9 sm:px-3.5 inline-flex items-center justify-center gap-1.5 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-semibold transition-colors whitespace-nowrap"
             >
-              <Radio className="w-3.5 h-3.5" />
-              <span>Program Card</span>
+              <Radio className="w-4 h-4 sm:w-3.5 sm:h-3.5 flex-shrink-0" />
+              <span className="hidden sm:inline">Program Card</span>
             </button>
           </div>
         </header>
@@ -2385,14 +2419,41 @@ export default function DashboardPage() {
                               </>
                             )}
                           </button>
-                          <HoldToConfirmButton
-                            onConfirm={() => handleDeleteCard(c.cardUid)}
-                            label="Hold"
-                            holdingLabel="..."
-                            doneLabel="Removed"
-                            icon={<Trash2 className="w-3.5 h-3.5" />}
-                            compact
-                          />
+                          <button
+                            type="button"
+                            onClick={() => openEditCardModal(c)}
+                            aria-label={`Edit ${c.staffName}`}
+                            title="Edit card"
+                            className="w-10 h-10 rounded-xl bg-slate-800 text-slate-300 hover:text-white hover:bg-slate-700 border border-slate-700 inline-flex items-center justify-center transition-colors"
+                          >
+                            <Pencil className="w-4 h-4" />
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => handleToggleCardStatus(c.cardUid, c.status)}
+                            aria-label={c.status === "active" ? `Disable ${c.staffName}` : `Enable ${c.staffName}`}
+                            title={c.status === "active" ? "Disable card" : "Enable card"}
+                            className={`w-10 h-10 rounded-xl border inline-flex items-center justify-center transition-colors ${
+                              c.status === "active"
+                                ? "bg-amber-500/10 text-amber-300 border-amber-500/30 hover:bg-amber-500/20"
+                                : "bg-emerald-500/10 text-emerald-300 border-emerald-500/30 hover:bg-emerald-500/20"
+                            }`}
+                          >
+                            {c.status === "active" ? (
+                              <Ban className="w-4 h-4" />
+                            ) : (
+                              <CheckCircle2 className="w-4 h-4" />
+                            )}
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => setDeleteCardTarget(c)}
+                            aria-label={`Delete ${c.staffName}`}
+                            title="Delete card"
+                            className="w-10 h-10 rounded-xl bg-rose-950/40 text-rose-400 hover:text-rose-300 hover:bg-rose-950/70 border border-rose-500/30 inline-flex items-center justify-center transition-colors"
+                          >
+                            <Trash2 className="w-4 h-4" />
+                          </button>
                         </div>
                       </div>
                     ))
@@ -2456,18 +2517,9 @@ export default function DashboardPage() {
                             <td className="py-3">
                               <button
                                 type="button"
-                                onClick={() => {
-                                  const isAll =
-                                    !c.assignedTables ||
-                                    c.assignedTables.length === 0 ||
-                                    c.assignedTables.includes("*") ||
-                                    c.assignedTables.includes("ALL");
-                                  setEditAccessCard(c);
-                                  setEditAccessMode(isAll ? "all" : "selected");
-                                  setEditAccessTables(isAll ? [] : c.assignedTables);
-                                }}
+                                onClick={() => openEditCardModal(c)}
                                 className="inline-flex items-center gap-1.5 text-[11px] px-2.5 py-1 rounded-lg bg-slate-800/80 hover:bg-slate-700 border border-slate-700/80 text-slate-200 transition-colors"
-                                title="Click to change which tables this staff card can unlock"
+                                title="Click to edit card & table access"
                               >
                                 <Server className="w-3 h-3 text-emerald-400" />
                                 <span>{formatAssignedTables(c.assignedTables)}</span>
@@ -2503,15 +2555,43 @@ export default function DashboardPage() {
                               {c.lastUsedAt ? new Date(c.lastUsedAt).toLocaleTimeString() : "Never"}
                             </td>
                             <td className="py-3 text-right">
-                              <HoldToConfirmButton
-                                onConfirm={() => handleDeleteCard(c.cardUid)}
-                                label="Hold"
-                                holdingLabel="..."
-                                doneLabel="Removed"
-                                icon={<Trash2 className="w-3.5 h-3.5" />}
-                                compact
-                                className="min-h-[34px] px-2.5 py-1 text-[11px]"
-                              />
+                              <div className="inline-flex items-center justify-end gap-1.5">
+                                <button
+                                  type="button"
+                                  onClick={() => openEditCardModal(c)}
+                                  aria-label={`Edit ${c.staffName}`}
+                                  title="Edit card"
+                                  className="w-8 h-8 rounded-lg bg-slate-800/80 hover:bg-slate-700 text-slate-300 hover:text-white border border-slate-700/80 inline-flex items-center justify-center transition-colors"
+                                >
+                                  <Pencil className="w-3.5 h-3.5" />
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => handleToggleCardStatus(c.cardUid, c.status)}
+                                  aria-label={c.status === "active" ? `Disable ${c.staffName}` : `Enable ${c.staffName}`}
+                                  title={c.status === "active" ? "Disable card" : "Enable card"}
+                                  className={`w-8 h-8 rounded-lg border inline-flex items-center justify-center transition-colors ${
+                                    c.status === "active"
+                                      ? "bg-amber-500/10 hover:bg-amber-500/20 text-amber-300 border-amber-500/30"
+                                      : "bg-emerald-500/10 hover:bg-emerald-500/20 text-emerald-300 border-emerald-500/30"
+                                  }`}
+                                >
+                                  {c.status === "active" ? (
+                                    <Ban className="w-3.5 h-3.5" />
+                                  ) : (
+                                    <CheckCircle2 className="w-3.5 h-3.5" />
+                                  )}
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => setDeleteCardTarget(c)}
+                                  aria-label={`Delete ${c.staffName}`}
+                                  title="Delete card"
+                                  className="w-8 h-8 rounded-lg bg-rose-950/40 hover:bg-rose-950/75 text-rose-400 hover:text-rose-300 border border-rose-500/30 inline-flex items-center justify-center transition-colors"
+                                >
+                                  <Trash2 className="w-3.5 h-3.5" />
+                                </button>
+                              </div>
                             </td>
                           </tr>
                         ))
@@ -3247,13 +3327,13 @@ export default function DashboardPage() {
         </div>
       )}
 
-      {/* MODAL: EDIT CARD TABLE ACCESS */}
+      {/* MODAL: EDIT STAFF CARD */}
       {editAccessCard && (
         <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/75 backdrop-blur-md">
           <div className="bg-slate-900 border border-slate-800 rounded-2xl max-w-md w-full p-6 shadow-2xl space-y-4">
             <div className="flex items-center justify-between border-b border-slate-800 pb-3">
               <div>
-                <h3 className="text-sm font-bold text-white">Table Access · {editAccessCard.staffName}</h3>
+                <h3 className="text-sm font-bold text-white">Edit Staff Card</h3>
                 <p className="text-[11px] text-slate-400 font-mono mt-0.5">{editAccessCard.cardUid}</p>
               </div>
               <button
@@ -3264,62 +3344,104 @@ export default function DashboardPage() {
               </button>
             </div>
 
-            <form onSubmit={handleSaveCardTableAccess} className="space-y-4">
-              <div className="grid grid-cols-2 gap-1.5 p-1 rounded-xl bg-slate-950/70 border border-slate-800">
-                <button
-                  type="button"
-                  onClick={() => setEditAccessMode("all")}
-                  className={`min-h-[38px] rounded-lg text-xs font-semibold transition-colors ${
-                    editAccessMode === "all"
-                      ? "bg-emerald-600 text-white"
-                      : "text-slate-400 hover:text-white"
-                  }`}
-                >
-                  All Tables
-                </button>
-                <button
-                  type="button"
-                  onClick={() => setEditAccessMode("selected")}
-                  className={`min-h-[38px] rounded-lg text-xs font-semibold transition-colors ${
-                    editAccessMode === "selected"
-                      ? "bg-emerald-600 text-white"
-                      : "text-slate-400 hover:text-white"
-                  }`}
-                >
-                  Select Tables ({editAccessTables.length})
-                </button>
+            <form onSubmit={handleSaveCardTableAccess} className="space-y-3.5">
+              <div>
+                <label className="block text-xs font-medium text-slate-300 mb-1">Staff Name</label>
+                <input
+                  type="text"
+                  required
+                  value={editCardName}
+                  onChange={(e) => setEditCardName(e.target.value)}
+                  className="w-full min-h-[40px] px-3 py-2 rounded-xl bg-slate-800 border border-slate-700 text-xs text-white"
+                />
               </div>
 
-              {editAccessMode === "selected" ? (
-                <div className="flex flex-wrap gap-1.5 p-3 rounded-xl bg-slate-950/50 border border-slate-800 max-h-40 overflow-y-auto">
-                  {tables.map((t) => {
-                    const checked = editAccessTables.includes(t.deviceId);
-                    return (
-                      <button
-                        key={t.deviceId}
-                        type="button"
-                        onClick={() =>
-                          setEditAccessTables((prev) =>
-                            checked ? prev.filter((id) => id !== t.deviceId) : [...prev, t.deviceId]
-                          )
-                        }
-                        className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-medium border transition-colors ${
-                          checked
-                            ? "bg-emerald-500/15 border-emerald-500/50 text-emerald-300"
-                            : "bg-slate-800/80 border-slate-700 text-slate-400 hover:text-white"
-                        }`}
-                      >
-                        {checked && <Check className="w-3 h-3" />}
-                        <span>{t.name}</span>
-                      </button>
-                    );
-                  })}
+              <div className="grid grid-cols-2 gap-3">
+                <div>
+                  <label className="block text-xs font-medium text-slate-300 mb-1">Staff ID</label>
+                  <input
+                    type="text"
+                    required
+                    value={editCardStaffId}
+                    onChange={(e) => setEditCardStaffId(e.target.value)}
+                    className="w-full min-h-[40px] px-3 py-2 rounded-xl bg-slate-800 border border-slate-700 text-xs text-white font-mono uppercase"
+                  />
                 </div>
-              ) : (
-                <p className="text-xs text-slate-400">
-                  This card can unlock every table in your venue, including any new tables you add later.
-                </p>
-              )}
+                <div>
+                  <label className="block text-xs font-medium text-slate-300 mb-1">Role</label>
+                  <select
+                    value={editCardRole}
+                    onChange={(e) => setEditCardRole(e.target.value as "admin" | "manager" | "staff" | "vip_member")}
+                    className="w-full min-h-[40px] px-3 py-2 rounded-xl bg-slate-800 border border-slate-700 text-xs text-white"
+                  >
+                    <option value="staff">Staff</option>
+                    <option value="manager">Manager</option>
+                    <option value="admin">Admin</option>
+                    <option value="vip_member">VIP Member</option>
+                  </select>
+                </div>
+              </div>
+
+              <div>
+                <label className="block text-xs font-medium text-slate-300 mb-1.5">
+                  Tables this card can unlock
+                </label>
+                <div className="grid grid-cols-2 gap-1.5 p-1 rounded-xl bg-slate-950/70 border border-slate-800 mb-2">
+                  <button
+                    type="button"
+                    onClick={() => setEditAccessMode("all")}
+                    className={`min-h-[38px] rounded-lg text-xs font-semibold transition-colors ${
+                      editAccessMode === "all"
+                        ? "bg-emerald-600 text-white"
+                        : "text-slate-400 hover:text-white"
+                    }`}
+                  >
+                    All Tables
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setEditAccessMode("selected")}
+                    className={`min-h-[38px] rounded-lg text-xs font-semibold transition-colors ${
+                      editAccessMode === "selected"
+                        ? "bg-emerald-600 text-white"
+                        : "text-slate-400 hover:text-white"
+                    }`}
+                  >
+                    Select Tables ({editAccessTables.length})
+                  </button>
+                </div>
+
+                {editAccessMode === "selected" ? (
+                  <div className="flex flex-wrap gap-1.5 p-3 rounded-xl bg-slate-950/50 border border-slate-800 max-h-36 overflow-y-auto">
+                    {tables.map((t) => {
+                      const checked = editAccessTables.includes(t.deviceId);
+                      return (
+                        <button
+                          key={t.deviceId}
+                          type="button"
+                          onClick={() =>
+                            setEditAccessTables((prev) =>
+                              checked ? prev.filter((id) => id !== t.deviceId) : [...prev, t.deviceId]
+                            )
+                          }
+                          className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-medium border transition-colors ${
+                            checked
+                              ? "bg-emerald-500/15 border-emerald-500/50 text-emerald-300"
+                              : "bg-slate-800/80 border-slate-700 text-slate-400 hover:text-white"
+                          }`}
+                        >
+                          {checked && <Check className="w-3 h-3" />}
+                          <span>{t.name}</span>
+                        </button>
+                      );
+                    })}
+                  </div>
+                ) : (
+                  <p className="text-[11px] text-slate-400">
+                    Unlocks every table in your venue, including new tables added later.
+                  </p>
+                )}
+              </div>
 
               <div className="pt-2 flex items-center justify-end gap-2">
                 <button
@@ -3334,10 +3456,52 @@ export default function DashboardPage() {
                   disabled={editAccessBusy || (editAccessMode === "selected" && editAccessTables.length === 0)}
                   className="min-h-[40px] px-4 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-semibold disabled:opacity-45 disabled:cursor-not-allowed"
                 >
-                  {editAccessBusy ? "Saving..." : "Save Access"}
+                  {editAccessBusy ? "Saving..." : "Save Changes"}
                 </button>
               </div>
             </form>
+          </div>
+        </div>
+      )}
+
+      {/* MODAL: DELETE STAFF CARD CONFIRMATION */}
+      {deleteCardTarget && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/75 backdrop-blur-md">
+          <div className="bg-slate-900 border border-slate-800 rounded-2xl max-w-sm w-full p-6 shadow-2xl space-y-4">
+            <div className="flex items-start justify-between gap-3">
+              <div>
+                <h3 className="text-sm font-bold text-white">Delete Staff Card?</h3>
+                <p className="text-xs text-slate-400 mt-1">
+                  This permanently removes <strong className="text-white">{deleteCardTarget.staffName}</strong>{" "}
+                  (<span className="font-mono text-slate-300">{deleteCardTarget.cardUid}</span>) from all tables.
+                </p>
+              </div>
+              <button
+                onClick={() => setDeleteCardTarget(null)}
+                className="p-1 rounded-lg text-slate-400 hover:text-white"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+            <div className="flex items-center justify-end gap-2 pt-2">
+              <button
+                type="button"
+                onClick={() => setDeleteCardTarget(null)}
+                className="min-h-[40px] px-4 py-2 rounded-xl bg-slate-800 text-slate-300 hover:text-white text-xs font-medium"
+              >
+                Cancel
+              </button>
+              <HoldToConfirmButton
+                onConfirm={async () => {
+                  await handleDeleteCard(deleteCardTarget.cardUid);
+                  setDeleteCardTarget(null);
+                }}
+                label="Hold to Delete"
+                holdingLabel="Keep holding..."
+                doneLabel="Deleted"
+                icon={<Trash2 className="w-3.5 h-3.5" />}
+              />
+            </div>
           </div>
         </div>
       )}

@@ -134,8 +134,15 @@ export function HoldToConfirmButton({
     };
   }, []);
 
-  const startHold = () => {
+  const startHold = (e?: React.PointerEvent<HTMLButtonElement>) => {
     if (disabled || busy) return;
+    if (e && typeof e.currentTarget.setPointerCapture === "function") {
+      try {
+        e.currentTarget.setPointerCapture(e.pointerId);
+      } catch {
+        // Ignore if capture is unsupported
+      }
+    }
     firedRef.current = false;
     setHolding(true);
     startRef.current = performance.now();
