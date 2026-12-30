@@ -371,6 +371,16 @@ export default function DashboardPage() {
   const [armSelectedTables, setArmSelectedTables] = useState<string[]>([]);
   const [armRole, setArmRole] = useState("staff");
   const [armStatusMsg, setArmStatusMsg] = useState("");
+  const [armPhase, setArmPhase] = useState<"form" | "waiting" | "success" | "timeout">("form");
+  const [armStartedAtMs, setArmStartedAtMs] = useState<number>(0);
+  const [armSecondsLeft, setArmSecondsLeft] = useState<number>(60);
+  const [armBusy, setArmBusy] = useState(false);
+  const [armEnrolledCard, setArmEnrolledCard] = useState<{
+    cardUid: string;
+    staffName: string;
+    staffId: string;
+    assignedTables: string[];
+  } | null>(null);
 
   // Edit Existing Staff Card Modal State (Name, ID, Role, Limit, Table Access)
   const [editAccessCard, setEditAccessCard] = useState<CardData | null>(null);
@@ -416,8 +426,75 @@ export default function DashboardPage() {
     setArmAccessMode("all");
     setArmSelectedTables([]);
     setArmStatusMsg("");
+    setArmPhase("form");
+    setArmEnrolledCard(null);
+    setArmSecondsLeft(60);
     setArmModalOpen(true);
   };
+
+  // Live 1s countdown + 2s polling while waiting for card tap on the table reader
+  useEffect(() => {
+    if (!armModalOpen || armPhase !== "waiting" || !armStartedAtMs) return;
+
+    const countdownId = setInterval(() => {
+      const elapsedSec = Math.floor((Date.now() - armStartedAtMs) / 1000);
+      const remaining = Math.max(0, 60 - elapsedSec);
+      setArmSecondsLeft(remaining);
+      if (remaining <= 0) {
+        setArmPhase("timeout");
+      }
+    }, 500);
+
+    const pollId = setInterval(async () => {
+      try {
+        const res = await fetch(`/api/dashboard?zone=${encodeURIComponent(zone)}`, { cache: "no-store" });
+        if (!res.ok) return;
+        const data = await res.json();
+        if (!data.ok) return;
+
+        const targetStaffId = (armStaffId || "").trim().toUpperCase();
+        const recentEvents: EventData[] = data.recentEvents || [];
+        const matchedEvent = recentEvents.find(
+          (ev) =>
+            ev.event === "card_written_success" &&
+            new Date(ev.createdAt).getTime() >= armStartedAtMs - 3000 &&
+            (ev.deviceId === armTargetDevice || (ev.staffId || "").toUpperCase() === targetStaffId)
+        );
+
+        const freshCards: CardData[] = data.cards || [];
+        const matchedCard = matchedEvent
+          ? freshCards.find((c) => c.cardUid === matchedEvent.cardUid)
+          : freshCards.find(
+              (c) =>
+                (c.staffId || "").toUpperCase() === targetStaffId &&
+                c.lastUsedDevice === armTargetDevice &&
+                !cards.some((old) => old.cardUid === c.cardUid)
+            );
+
+        if (matchedEvent || matchedCard) {
+          setArmEnrolledCard({
+            cardUid: matchedCard?.cardUid || matchedEvent?.cardUid || "Enrolled",
+            staffName: matchedCard?.staffName || matchedEvent?.staffName || armStaffName,
+            staffId: matchedCard?.staffId || matchedEvent?.staffId || targetStaffId,
+            assignedTables:
+              matchedCard?.assignedTables ||
+              (armAccessMode === "all" ? ["*"] : armSelectedTables),
+          });
+          setArmPhase("success");
+          fetchDashboardData();
+          showNotification(`Staff card added for ${matchedCard?.staffName || armStaffName}!`);
+        }
+      } catch {
+        // Keep polling until tapped or 60s timeout
+      }
+    }, 2000);
+
+    return () => {
+      clearInterval(countdownId);
+      clearInterval(pollId);
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [armModalOpen, armPhase, armStartedAtMs, armTargetDevice, armStaffId, armStaffName, zone]);
 
   const formatAssignedTables = (assigned?: string[]) => {
     if (!assigned || assigned.length === 0 || assigned.includes("*") || assigned.includes("ALL")) {
@@ -485,7 +562,8 @@ export default function DashboardPage() {
       return;
     }
 
-    setArmStatusMsg("Sending command to table reader...");
+    setArmBusy(true);
+    setArmStatusMsg("");
     try {
       const res = await fetch("/api/dashboard", {
         method: "POST",
@@ -501,21 +579,30 @@ export default function DashboardPage() {
       });
       const data = await res.json();
       if (data.ok) {
-        setArmStatusMsg(data.message);
-        setTimeout(() => {
-          setArmModalOpen(false);
-          setArmStatusMsg("");
-          setArmStaffName("");
-          setArmStaffId("");
-          fetchDashboardData();
-        }, 1800);
+        setArmStaffId(resolvedStaffId);
+        setArmStartedAtMs(Date.now());
+        setArmSecondsLeft(60);
+        setArmPhase("waiting");
+        fetchDashboardData();
       } else {
         setArmStatusMsg(`Error: ${data.error}`);
       }
     } catch (err: unknown) {
       const message = err instanceof Error ? err.message : "Failed";
       setArmStatusMsg(`Failed: ${message}`);
+    } finally {
+      setArmBusy(false);
     }
+  };
+
+  const handleCloseArmModal = async () => {
+    if (armPhase === "waiting" && armTargetDevice) {
+      await handleDisarmWriter(armTargetDevice);
+    }
+    setArmModalOpen(false);
+    setArmPhase("form");
+    setArmStatusMsg("");
+    setArmEnrolledCard(null);
   };
 
   const handleSaveCardTableAccess = async (e: React.FormEvent) => {
@@ -3126,15 +3213,139 @@ export default function DashboardPage() {
                 </h3>
               </div>
               <button
-                onClick={() => setArmModalOpen(false)}
+                type="button"
+                onClick={handleCloseArmModal}
                 className="p-1 rounded-lg text-slate-400 hover:text-white"
               >
                 <X className="w-4 h-4" />
               </button>
             </div>
 
+            {armPhase === "waiting" ? (
+              <div className="py-4 space-y-5 text-center">
+                <div className="relative mx-auto w-16 h-16 rounded-2xl bg-emerald-500/10 border border-emerald-500/30 flex items-center justify-center">
+                  <Radio className="w-8 h-8 text-emerald-400 animate-pulse" />
+                </div>
+
+                <div className="space-y-1.5">
+                  <h4 className="text-base font-bold text-white">Tap Blank Card Now</h4>
+                  <p className="text-xs text-slate-400 max-w-xs mx-auto leading-relaxed">
+                    Hold a blank RFID card against{" "}
+                    <strong className="text-white">
+                      {tables.find((t) => t.deviceId === armTargetDevice)?.name || armTargetDevice}
+                    </strong>
+                    &apos;s reader to enroll <strong className="text-emerald-300">{armStaffName}</strong>{" "}
+                    (<span className="font-mono">{armStaffId}</span>).
+                  </p>
+                </div>
+
+                <div className="space-y-1.5">
+                  <div className="h-1.5 w-full rounded-full bg-slate-800 overflow-hidden">
+                    <div
+                      className="h-full bg-emerald-500 transition-all duration-500"
+                      style={{ width: `${Math.round((armSecondsLeft / 60) * 100)}%` }}
+                    />
+                  </div>
+                  <p className="text-[11px] font-mono text-slate-400">
+                    Waiting for card tap · <span className="text-emerald-400 font-semibold">{armSecondsLeft}s</span> remaining
+                  </p>
+                </div>
+
+                <div className="pt-2 flex items-center justify-center">
+                  <button
+                    type="button"
+                    onClick={handleCloseArmModal}
+                    className="min-h-[40px] px-4 py-2 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-300 hover:text-white text-xs font-medium border border-slate-700"
+                  >
+                    Cancel &amp; Disarm Reader
+                  </button>
+                </div>
+              </div>
+            ) : armPhase === "success" && armEnrolledCard ? (
+              <div className="py-4 space-y-5 text-center">
+                <div className="mx-auto w-14 h-14 rounded-2xl bg-emerald-500/15 border border-emerald-500/40 flex items-center justify-center">
+                  <CheckCircle2 className="w-7 h-7 text-emerald-400" />
+                </div>
+
+                <div className="space-y-1">
+                  <h4 className="text-base font-bold text-white">Staff Card Added</h4>
+                  <p className="text-xs text-slate-400">
+                    Card encoded and synced to your venue whitelist.
+                  </p>
+                </div>
+
+                <div className="p-3.5 rounded-xl bg-slate-950/70 border border-slate-800 text-left space-y-1.5 text-xs">
+                  <div className="flex justify-between">
+                    <span className="text-slate-400">Staff</span>
+                    <span className="font-semibold text-white">
+                      {armEnrolledCard.staffName}{" "}
+                      <span className="font-mono text-slate-400">({armEnrolledCard.staffId})</span>
+                    </span>
+                  </div>
+                  <div className="flex justify-between">
+                    <span className="text-slate-400">Card UID</span>
+                    <span className="font-mono text-emerald-400 font-semibold">{armEnrolledCard.cardUid}</span>
+                  </div>
+                  <div className="flex justify-between">
+                    <span className="text-slate-400">Table Access</span>
+                    <span className="text-slate-200">{formatAssignedTables(armEnrolledCard.assignedTables)}</span>
+                  </div>
+                </div>
+
+                <div className="flex items-center justify-end gap-2 pt-1">
+                  <button
+                    type="button"
+                    onClick={() => openArmModal(armTargetDevice)}
+                    className="min-h-[40px] px-4 py-2 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-200 text-xs font-medium"
+                  >
+                    Program Another
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setArmModalOpen(false);
+                      setArmPhase("form");
+                      setArmStaffName("");
+                      setArmEnrolledCard(null);
+                    }}
+                    className="min-h-[40px] px-5 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-semibold"
+                  >
+                    Done
+                  </button>
+                </div>
+              </div>
+            ) : armPhase === "timeout" ? (
+              <div className="py-4 space-y-4 text-center">
+                <div className="mx-auto w-14 h-14 rounded-2xl bg-amber-500/10 border border-amber-500/30 flex items-center justify-center">
+                  <Clock className="w-7 h-7 text-amber-400" />
+                </div>
+                <div className="space-y-1">
+                  <h4 className="text-base font-bold text-white">No Card Tapped</h4>
+                  <p className="text-xs text-slate-400 max-w-xs mx-auto">
+                    The 60-second window expired before a card was detected on the table reader. Make sure the table is online and try again.
+                  </p>
+                </div>
+                <div className="flex items-center justify-center gap-2 pt-2">
+                  <button
+                    type="button"
+                    onClick={handleCloseArmModal}
+                    className="min-h-[40px] px-4 py-2 rounded-xl bg-slate-800 text-slate-300 hover:text-white text-xs font-medium"
+                  >
+                    Close
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setArmPhase("form")}
+                    className="min-h-[40px] px-4 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-semibold"
+                  >
+                    Try Again
+                  </button>
+                </div>
+              </div>
+            ) : (
+              <>
             <p className="text-xs text-slate-400">
-              Select an online table node. Once armed, hold any blank MIFARE 1K card or keyfob against the table&apos;s RFID Pod. The device will encode the staff credentials and upload the new UID to MongoDB.
+              Arm an online table reader, then hold a blank RFID card against the reader to enroll the staff member.
             </p>
 
             <form onSubmit={handleArmWriter} className="space-y-4">
@@ -3309,20 +3520,22 @@ export default function DashboardPage() {
               <div className="pt-2 flex items-center justify-end gap-2">
                 <button
                   type="button"
-                  onClick={() => setArmModalOpen(false)}
+                  onClick={handleCloseArmModal}
                   className="min-h-[40px] px-4 py-2 rounded-xl bg-slate-800 text-slate-300 hover:text-white text-xs font-medium"
                 >
                   Cancel
                 </button>
                 <button
                   type="submit"
-                  disabled={!armTargetDevice || (armAccessMode === "selected" && armSelectedTables.length === 0)}
+                  disabled={armBusy || !armTargetDevice || (armAccessMode === "selected" && armSelectedTables.length === 0)}
                   className="min-h-[40px] px-4 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-semibold disabled:opacity-45 disabled:cursor-not-allowed"
                 >
-                  Arm Reader (60s)
+                  {armBusy ? "Arming..." : "Arm Reader (60s)"}
                 </button>
               </div>
             </form>
+              </>
+            )}
           </div>
         </div>
       )}

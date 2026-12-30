@@ -378,8 +378,8 @@ unsigned long lastRackTriggerTime = 0;
 
 // Offline event spooling queue
 struct QueuedRackEvent {
-  char event[20];
-  char trigger[16];
+  char event[28];   // Fits "unauthorized_card_attempt" (25 chars + null) without truncation
+  char trigger[8];  // Fits "rfid", "button", "cloud", "system" (keeps struct exact 160 bytes)
   char cardUid[24];
   char staffName[24];
   char staffId[24];

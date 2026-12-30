@@ -5,6 +5,31 @@ import { computeClaimPin, parseSerialToChipId } from "@/lib/hardware";
 
 export const dynamic = "force-dynamic";
 
+type ValidRackEvent =
+  | "button_press"
+  | "card_written_success"
+  | "unauthorized_card_attempt"
+  | "blocked_card_attempt"
+  | "heartbeat"
+  | "remote_unlock";
+
+function normalizeRackEventType(raw: unknown): ValidRackEvent {
+  const s = typeof raw === "string" ? raw.trim().toLowerCase() : "";
+  if (s === "button_press" || s === "rack_unlock") return "button_press";
+  if (s.startsWith("unauthorized_card")) return "unauthorized_card_attempt";
+  if (s.startsWith("blocked_card")) return "blocked_card_attempt";
+  if (s.startsWith("card_written")) return "card_written_success";
+  if (s.startsWith("remote_unlock")) return "remote_unlock";
+  if (s === "heartbeat") return "heartbeat";
+  return "button_press";
+}
+
+function normalizeTrigger(raw: unknown, hasCardUid: boolean): "rfid" | "button" | "cloud" | "system" {
+  const s = typeof raw === "string" ? raw.trim().toLowerCase() : "";
+  if (s === "rfid" || s === "button" || s === "cloud" || s === "system") return s;
+  return hasCardUid ? "rfid" : "button";
+}
+
 async function buildHardwareSyncResponse(deviceId: string) {
   const device = await TableDevice.findOne({ deviceId }).lean();
 
@@ -226,10 +251,9 @@ export async function POST(req: NextRequest) {
           }
         }
 
-        const evType = item.event || "button_press";
-        const trigger =
-          item.trigger || (item.card_uid ? "rfid" : "button");
+        const evType = normalizeRackEventType(item.event);
         const cardUid = (item.card_uid || "").toUpperCase().trim();
+        const trigger = normalizeTrigger(item.trigger, Boolean(cardUid));
         let staffName = item.staff_name || "";
         let staffId = item.staff_id || "";
 
@@ -300,10 +324,9 @@ export async function POST(req: NextRequest) {
       }
     } else {
       // Single real-time event payload
-      const evType: string = body.event || "heartbeat";
-      const trigger: "rfid" | "button" | "cloud" | "system" =
-        body.trigger || (body.card_uid ? "rfid" : "button");
+      const evType = normalizeRackEventType(body.event || "heartbeat");
       const cardUid: string = (body.card_uid || "").toUpperCase().trim();
+      const trigger = normalizeTrigger(body.trigger, Boolean(cardUid));
       let staffName: string = body.staff_name || "";
       let staffId: string = body.staff_id || "";
 
