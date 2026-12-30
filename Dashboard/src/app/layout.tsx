@@ -3,8 +3,9 @@ import "./globals.css";
 import { Providers } from "@/components/Providers";
 
 export const metadata: Metadata = {
-  title: "Snooka | SnookaHub.com — Billiards Fleet & Revenue Console",
-  description: "Automated billiards table telemetry, staff RFID access, and shift cash reconciliation on SnookaHub.com",
+  title: "Snooka by Smarthivetech Solutions — Snooker Table Telemetry & Revenue Console",
+  description:
+    "Smart RFID card-tap ball release, live table telemetry, staff card control, and shift revenue tracking for snooker centres by Smarthivetech Solutions.",
   icons: {
     icon: "/snooka-logo.png",
     apple: "/snooka-logo.png",

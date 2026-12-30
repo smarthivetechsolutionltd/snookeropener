@@ -2,25 +2,30 @@
 #include <WiFi.h>
 #include <WebServer.h>
 #include <DNSServer.h>
-#include <ESPmDNS.h>
 #include <EEPROM.h>
 #include <LittleFS.h>
 #include <Update.h>
-#include <HTTPUpdate.h>
 #include <HTTPClient.h>
+#include <HTTPUpdate.h>
 #include <WiFiClientSecure.h>
 #include <SPI.h>
 #include <MFRC522.h>
 #include <ESP32Servo.h>
+#include <esp_system.h>
 #include <time.h>
 #include <sys/time.h>
 #include <WiFiUdp.h>
 #include "web_pages.h"
+#include "sim800l_failover.h"
 
-#define CURRENT_FIRMWARE_VERSION "v2.0.0-esp32"
+#define FIRMWARE_VERSION "Snooka V2.5-ESP32"
 
 // ==================== FORWARD DECLARATIONS ====================
 uint32_t getChipId();
+String getResetReasonStr();
+void beepFeedback(int count, int onMs, int offMs);
+void startBuzzerPulse(unsigned long durationMs);
+void updateBuzzer();
 void initHardwareIdentity();
 uint32_t computeClaimPin(uint32_t chipId);
 void handleDashboard();
@@ -57,20 +62,36 @@ void saveCredentials();
 bool isSoftAPClient();
 bool requireAuth();
 String escapeJson(const String& str);
-void setRGB(bool red, bool green);
+void setRGB(bool red, bool green, bool blue = false);
 void updateLED();
 void updateNFC();
 bool isCardPresent();
 void updateServo();
 void triggerServoDoorLock();
+void loadServoAngles();
+void saveServoAngles();
+void handleServoConfig();
+void setServoInFlight(bool active);
+void appendDeviceLog(const char* level, const char* tag, const String& msg);
+void checkServoBrownoutOnBoot();
+void handleDeviceLogs();
+void handleDeviceLogsClear();
 void sendCloudEvent(const char* eventType, const char* cardUid = "");
-void parseCloudCommands(const String& json);
-void checkForCloudOta(const String& json);
-void executeCloudOta(const String& firmwareUrl, const String& targetVersion);
 void handleCounterReset();
 void handleKeepAlive();
 void updateKeepAlive();
+void loadSavedWiFi();
+void saveSavedWiFi();
 void loadBootCount();
+void processCloudSyncResponse(const String& json);
+void performCloudOtaIfPending();
+bool addSavedWiFi(const char* ssid, const char* pass);
+bool removeSavedWiFi(const char* ssid);
+void connectWiFiWithoutReboot(const char* ssid, const char* pass);
+void updateWiFiReconnect();
+void handleWifiConnect();
+void handleWifiForget();
+void handleSavedWifiList();
 void loadRackCounter();
 void saveRackCounter();
 void loadOfflineQueue();
@@ -85,10 +106,20 @@ void saveAuthorizedCards();
 #define ADDR_GUI_USER     98   // 17 bytes (max 16 chars + null)
 #define ADDR_GUI_PASS     115  // 17 bytes (max 16 chars + null)
 #define ADDR_FLAG         132  // 1 byte
-#define INIT_FLAG         0xB2 // V1.0 General Product Schema
+#define INIT_FLAG         0xB1 // Migration flag for expanded credential schema
 #define ADDR_KEEPALIVE    470  // 1 byte (1 = enabled, 0 = disabled)
-#define ADDR_CLOUD_URL    480  // 160 bytes (max 159 chars + null)
-#define ADDR_CLOUD_TOKEN  640  // 64 bytes (max 63 chars + null)
+#define ADDR_DEVICE_ID    472  // 32 bytes (Adrenaline cloud table binding, e.g. "snooker_table_1")
+
+// Persisted Servo Calibration Angles (510..512) - Survives reboots
+#define ADDR_SERVO_FLAG   510 // 1 byte
+#define SERVO_FLAG_VAL    0x5A
+#define ADDR_SERVO_START  511 // 1 byte uint8_t (0..180, starting/locked angle)
+#define ADDR_SERVO_END    512 // 1 byte uint8_t (0..180, ending/unlocked angle)
+#define ADDR_SERVO_IN_FLIGHT 513 // 1 byte (0xA5 while servo sweep active; detects mid-sweep brownout/reboot)
+#define SERVO_IN_FLIGHT_VAL  0xA5
+#define ADDR_SERVO_HOLD_FLAG 514 // 1 byte
+#define SERVO_HOLD_FLAG_VAL  0x5B
+#define ADDR_SERVO_HOLD_SEC  515 // 1 byte uint8_t (2..10 seconds, gate open hold time)
 
 // Multi-WiFi Memory Block (710..1105) - Remembers previously connected networks
 #define ADDR_SAVED_WIFI_FLAG  710 // 1 byte
@@ -97,28 +128,28 @@ void saveAuthorizedCards();
 #define ADDR_SAVED_WIFI_START 712 // 4 entries * 98 bytes = 392 bytes (712..1103)
 #define MAX_SAVED_WIFI        4
 
-// Persisted Session Rack Counter (1110..1114)
-#define ADDR_RACK_COUNTER_FLAG  1110 // 1 byte
-#define RACK_COUNTER_FLAG_VAL   0xA3
-#define ADDR_RACK_COUNTER_VAL   1111 // 4 bytes (uint32_t)
+// Persisted Session Rack Counter (1110..1114) - Survives power bank disconnect/reboot
+#define ADDR_RACK_COUNTER_FLAG 1110 // 1 byte
+#define RACK_COUNTER_FLAG_VAL  0xA3
+#define ADDR_RACK_COUNTER_VAL  1111 // 4 bytes (uint32_t)
 
 // Persisted Boot Counter (1115..1119) - Used for unique idempotent client_event_id
-#define ADDR_BOOT_COUNT_FLAG    1115 // 1 byte
-#define BOOT_COUNT_FLAG_VAL     0xB7
-#define ADDR_BOOT_COUNT_VAL     1116 // 4 bytes (uint32_t)
+#define ADDR_BOOT_COUNT_FLAG   1115 // 1 byte
+#define BOOT_COUNT_FLAG_VAL    0xB7
+#define ADDR_BOOT_COUNT_VAL    1116 // 4 bytes (uint32_t)
 
 // Persisted Offline Event Spooling Queue (1120..3041) - Up to 12 offline games * 160 bytes
-#define ADDR_OFFLINE_Q_FLAG     1120 // 1 byte
-#define OFFLINE_Q_FLAG_VAL      0xD4
-#define ADDR_OFFLINE_Q_COUNT    1121 // 1 byte
-#define ADDR_OFFLINE_Q_START    1122 // 12 * 160 = 1920 bytes (1122..3041)
+#define ADDR_OFFLINE_Q_FLAG    1120 // 1 byte
+#define OFFLINE_Q_FLAG_VAL     0xD4
+#define ADDR_OFFLINE_Q_COUNT   1121 // 1 byte
+#define ADDR_OFFLINE_Q_START   1122 // 12 * 160 = 1920 bytes (1122..3041)
 #define MAX_PERSISTED_OFFLINE_Q 12
 
 // Persisted Authorized Cards Cache (3080..4033) - Up to 14 cards * 68 bytes
-#define ADDR_AUTH_CARDS_FLAG    3080 // 1 byte
-#define AUTH_CARDS_FLAG_VAL     0xF2
-#define ADDR_AUTH_CARDS_COUNT   3081 // 1 byte
-#define ADDR_AUTH_CARDS_START   3082 // 14 * 68 = 952 bytes (3082..4033)
+#define ADDR_AUTH_CARDS_FLAG   3080 // 1 byte
+#define AUTH_CARDS_FLAG_VAL    0xF2
+#define ADDR_AUTH_CARDS_COUNT  3081 // 1 byte
+#define ADDR_AUTH_CARDS_START  3082 // 14 * 68 = 952 bytes (3082..4033)
 #define MAX_PERSISTED_AUTH_CARDS 14
 
 struct SavedWiFiNetwork {
@@ -128,14 +159,6 @@ struct SavedWiFiNetwork {
 
 SavedWiFiNetwork savedNetworks[MAX_SAVED_WIFI];
 uint8_t savedNetworkCount = 0;
-
-// Forward declarations for multi-wifi & reconnect
-void loadSavedWiFi();
-void saveSavedWiFi();
-bool addSavedWiFi(const char* ssid, const char* pass);
-bool removeSavedWiFi(const char* ssid);
-void connectWiFiWithoutReboot(const char* ssid, const char* pass);
-void updateWiFiReconnect();
 
 // Snooker 48-Hour Daily Reports EEPROM block (133..275)
 #define SNOOKER_FLAG_ADDR  133
@@ -168,14 +191,9 @@ uint8_t blockedCardsCount = 0;
 // ==================== DYNAMIC HARDWARE IDENTITY & CLOUD PAIRING ====================
 char deviceSerial[24] = "SMP-000000";
 char claimPinStr[8]   = "000000";
-char deviceId[32]     = "snooker_000000";
-char apSSID[32]       = "Smarthive-000000";
+char deviceId[32]     = "snooker_000000"; // Auto-derived from ESP32 Chip ID (e.g. snooker_88411b)
+char apSSID[32]       = "Snooka-000000";
 const char* apPassword = "setup1234";
-
-uint32_t getChipId() {
-  uint64_t mac = ESP.getEfuseMac();
-  return (uint32_t)(mac & 0xFFFFFF); // Bottom 24-bit unique silicon ID
-}
 
 uint32_t computeClaimPin(uint32_t chipId) {
   uint32_t hash = chipId ^ 0x5a3c9e71;
@@ -185,11 +203,35 @@ uint32_t computeClaimPin(uint32_t chipId) {
   return 100000 + (hash % 900000);
 }
 
+uint32_t getChipId() {
+  uint64_t mac = ESP.getEfuseMac();
+  return (uint32_t)((mac >> 24) & 0xFFFFFF);
+}
+
+String getResetReasonStr() {
+  switch (esp_reset_reason()) {
+    case ESP_RST_POWERON:   return "POWERON";
+    case ESP_RST_EXT:       return "EXT_RESET";
+    case ESP_RST_SW:        return "SW_RESET";
+    case ESP_RST_PANIC:     return "PANIC";
+    case ESP_RST_INT_WDT:   return "INT_WDT";
+    case ESP_RST_TASK_WDT:  return "TASK_WDT";
+    case ESP_RST_WDT:       return "WDT";
+    case ESP_RST_DEEPSLEEP: return "DEEPSLEEP";
+    case ESP_RST_BROWNOUT:  return "BROWNOUT";
+    default:                return "UNKNOWN";
+  }
+}
+
 void initHardwareIdentity() {
   uint32_t chipId = getChipId();
   snprintf(deviceSerial, sizeof(deviceSerial), "SMP-%06X", chipId);
-  snprintf(deviceId, sizeof(deviceId), "snooker_%06x", chipId);
-  snprintf(apSSID, sizeof(apSSID), "Smarthive-%06X", chipId);
+  // Unique per-board SnookaHub table identifier derived from silicon Chip ID
+  // Can still be customized via local Settings portal if needed
+  if (strlen(deviceId) == 0 || strcmp(deviceId, "snooker_000000") == 0) {
+    snprintf(deviceId, sizeof(deviceId), "snooker_%06x", chipId);
+  }
+  snprintf(apSSID, sizeof(apSSID), "Snooka-%06X", chipId);
 
   uint32_t pin = computeClaimPin(chipId);
   snprintf(claimPinStr, sizeof(claimPinStr), "%06u", pin);
@@ -209,26 +251,27 @@ unsigned long lastStatusUpdate = 0;
 unsigned long lastLedToggle = 0;
 bool ledState = HIGH;
 
-// ==================== SNOOKER HARDWARE CONFIGURATION (ESP32 DEVKIT V1) ====================
-// 1. RC522 RFID / NFC Reader (Hardware VSPI Bus):
+// ==================== SNOOKER HARDWARE CONFIGURATION ====================
+// 1. RC522 RFID / NFC Reader (Hardware VSPI on ESP32):
 // -------------------------------------------------------------------------
-// Wire Connection:
-//   3.3V (VCC) -> 3V3 Pin on ESP32 (CAUTION: NEVER 5V!)
-//   GND        -> Common GND
-//   RST        -> ESP32 GPIO 22
-//   SDA (SS)   -> ESP32 GPIO 5  (Hardware VSPI SS)
-//   SCK        -> ESP32 GPIO 18 (Hardware VSPI SCK)
-//   MOSI       -> ESP32 GPIO 23 (Hardware VSPI MOSI)
-//   MISO       -> ESP32 GPIO 19 (Hardware VSPI MISO)
+// RC522 Pin  | ESP32 GPIO | Notes
+// -----------|------------|------------------------------------------------
+// 3.3V (VCC) | 3V3        | CAUTION: Connect to 3.3V ONLY! NOT 5V!
+// RST        | GPIO 22    | Configurable Reset pin
+// GND        | GND        | Common Ground
+// MISO       | GPIO 19    | Hardware VSPI MISO
+// MOSI       | GPIO 23    | Hardware VSPI MOSI
+// SCK        | GPIO 18    | Hardware VSPI Clock
+// SDA (SS)   | GPIO 5     | Hardware VSPI Chip Select
 // -------------------------------------------------------------------------
-#define RC522_SS_PIN   5  // GPIO 5 (VSPI SS)
+#define RC522_SS_PIN   5  // GPIO 5 (VSPI SS / SDA)
 #define RC522_RST_PIN  22 // GPIO 22 (Reset)
 
 MFRC522 mfrc522(RC522_SS_PIN, RC522_RST_PIN);
 byte rc522FirmwareVersion = 0x00;
 bool rfidWritePending = false;
 unsigned long rfidWriteArmTime = 0;
-const unsigned long RFID_WRITE_TIMEOUT_MS = 25000; // 25s window to present card
+const unsigned long RFID_WRITE_TIMEOUT_MS = 65000; // 65s window to match Adrenaline Cloud arming duration
 char pendingStaffName[17] = "";
 char pendingStaffId[17] = "";
 String rfidWriteStatus = "IDLE";
@@ -245,14 +288,20 @@ const unsigned long NFC_COOLDOWN_MS = 800; // 0.8s responsive cooldown between c
 // 2. MG996R High-Torque Metal Gear Servo Door Lock:
 // -------------------------------------------------------------------------
 // Wire Connection:
-//   Orange / Yellow (PWM Signal) -> ESP32 GPIO 13 (Hardware LEDC PWM)
-//   Red (+5V Power)              -> Direct 5V Power Rail (+ 470uF Capacitor [+])
-//   Brown / Black (Ground)       -> Common GND          (- 470uF Capacitor [-])
+// Orange / Yellow (PWM Signal) -> ESP32 GPIO 13 (Hardware LEDC PWM)
+// Red (5V Power)               -> 5V High-Current Rail (from Power Bank / 2A+ Supply) [NEVER 3.3V!]
+// Brown / Black (Ground)       -> Common GND
+// IMPORTANT: Place a 470uF - 1000uF electrolytic capacitor across Servo 5V & GND
+//            to buffer the 1.5A - 2.5A peak inrush current and prevent ESP brownout.
 // -------------------------------------------------------------------------
 #define SERVO_PIN            13   // GPIO 13 (Hardware PWM)
-#define SERVO_LOCKED_ANGLE   180  // Full 180 deg travel for ball gate release
-#define SERVO_UNLOCKED_ANGLE 0    // Full open angle (0 deg)
+#define SERVO_LOCKED_ANGLE   180  // Default starting/locked angle (configurable via Web UI)
+#define SERVO_UNLOCKED_ANGLE 0    // Default ending/unlocked angle (configurable via Web UI)
 #define UNLOCK_HOLD_MS       3000 // How long to stay open (milliseconds)
+
+int servoStartAngle = SERVO_LOCKED_ANGLE;
+int servoEndAngle   = SERVO_UNLOCKED_ANGLE;
+int servoHoldSec    = 4; // Configurable gate open hold time (2..10 seconds, default 4s)
 
 Servo lockServo;
 bool servoUnlocked = false;
@@ -261,6 +310,7 @@ bool servoDetached = true;
 // Non-blocking smooth soft-start motion state machine
 enum ServoMotionState {
   SERVO_IDLE_DETACHED,
+  SERVO_PRE_ATTACH_DELAY, // Waits 120ms so HTTP/Wi-Fi TX finishes before MG996R attaches (anti-brownout)
   SERVO_SWEEPING_OPEN,
   SERVO_HOLDING_OPEN,
   SERVO_SWEEPING_CLOSE,
@@ -270,54 +320,61 @@ enum ServoMotionState {
 ServoMotionState servoState = SERVO_IDLE_DETACHED;
 int currentServoAngle = SERVO_LOCKED_ANGLE;
 unsigned long lastServoStepTime = 0;
+unsigned long servoPreAttachStartTime = 0;
 unsigned long servoHoldStartTime = 0;
 unsigned long servoCloseSettleStartTime = 0;
+unsigned long lastServoDetachMs = 0;
 
-// 3. Status Indicator (RGB LED):
+// Built-in Multi-Rack Stress Test Runner (runs autonomously on ESP32)
+bool stressTestActive = false;
+int stressTestTotal = 0;
+int stressTestDone = 0;
+int stressTestGapSec = 3;
+unsigned long stressTestNextMs = 0;
+
+// 3. Status Indicator (Full RGB LED Module + Active Piezo Buzzer):
 // -------------------------------------------------------------------------
-// Wire Connection (Common Cathode):
+// Provides clear visual feedback on the table cabinet:
+//   - Green Heartbeat: Online / Table Ready
+//   - Rapid Green Blink (5Hz): Card Authorized / Ball Gate Open
+//   - Cyan Pulse (Blue+Green): Multi-Rack Stress Test / Cloud OTA Active
+//   - Amber Pulse (Red+Green): Reader Armed in Tap-to-Program Mode
+//   - Blue Blink: Offline / SoftAP / Wi-Fi Connecting
+//   - Red Flash / Strobe: Unauthorized or Blacklisted Card Rejected
+//
+// Wiring for Standard RGB Module (Common Cathode, HW-479) + Active Buzzer:
 //   RGB Pin R (Red)   -> ESP32 GPIO 26
 //   RGB Pin G (Green) -> ESP32 GPIO 27
+//   RGB Pin B (Blue)  -> ESP32 GPIO 14
 //   RGB Pin - (GND)   -> ESP32 GND
+//   Active Buzzer (+) -> ESP32 GPIO 25  (GND -> Common GND)
 // -------------------------------------------------------------------------
-#define LED_RED_PIN        26 // GPIO 26 (Red Status Channel)
-#define LED_GREEN_PIN      27 // GPIO 27 (Green Status Channel)
-#define RGB_COMMON_CATHODE 1  // 1 = Common Cathode (GND pin, HIGH = ON); 0 = Common Anode (VCC pin, LOW = ON)
+#define LED_RED_PIN   26 // GPIO 26 (Red Status Channel)
+#define LED_GREEN_PIN 27 // GPIO 27 (Green Status Channel)
+#define LED_BLUE_PIN  14 // GPIO 14 (Blue Status Channel)
+#define BUZZER_PIN    25 // GPIO 25 (Active Piezo Buzzer - HIGH = ON)
+#define RGB_COMMON_CATHODE 1 // 1 = Common Cathode (GND pin, HIGH = ON); 0 = Common Anode (VCC pin, LOW = ON)
 
 #ifndef LED_BUILTIN
-#define LED_BUILTIN        2  // Standard onboard blue LED on ESP32 DevKit (GPIO 2)
+#define LED_BUILTIN   2  // Standard onboard blue LED on ESP32 DevKit (GPIO 2)
 #endif
-
-// 4. Onboard Bench Test / Manual Ball Release Pushbutton (SW1):
-#define TEST_BUTTON_PIN    32 // GPIO 32 (Tactile Switch with Internal Pull-Up to GND)
 
 volatile unsigned long sessionRackCount = 0;
 bool keepAliveEnabled = false;
 
-// ==================== SMARTHIVE UNIFIED CLOUD BACKEND ====================
-// Production domain pre-configured from factory. Customers NEVER need to type API URLs.
-#define PRODUCTION_CLOUD_SYNC_URL "https://pool.smarthivetech.com/api/snooker/sync"
+// ==================== SNOOKAHUB CLOUD SYNC CONFIGURATION ====================
+// Production endpoint on SnookaHub.com (or LAN IP for local dev)
+char adrenalineCloudUrl[160] = "https://snookahub.com/api/snooker/sync";
+// char adrenalineCloudUrl[160] = "http://192.168.5.6:3000/api/snooker/sync";
 
-// Set to true while developing locally; set to false for production hardware release
-#define USE_LOCAL_DEV             true
-#define DEV_MACHINE_IP            "192.168.5.3"
-#define DEV_CLOUD_SYNC_URL        "http://" DEV_MACHINE_IP ":3000/api/snooker/sync"
-
-#if USE_LOCAL_DEV
-char cloudApiUrl[160] = DEV_CLOUD_SYNC_URL;
-#else
-char cloudApiUrl[160] = PRODUCTION_CLOUD_SYNC_URL;
-#endif
-
-char cloudDeviceToken[64] = "smarthive_table_secret_2026";
-bool cloudSyncPending = false;
-bool isMaintenanceLocked = false;
+const char* adrenalineDeviceToken = "adrenaline_snooker_secret_2026";
+bool adrenalineSyncPending = false;
 unsigned long lastCloudSyncAttempt = 0;
-const unsigned long CLOUD_HEARTBEAT_INTERVAL = 15000; // 15s heartbeat interval (balanced for TLS RAM stability & rapid cloud response)
+const unsigned long CLOUD_HEARTBEAT_INTERVAL = 8000; // 8s heartbeat interval (responsive for rapid Adrenaline cloud card arming)
 
 // Anti-jiggle / double-trigger refractory lockout
 unsigned long lastRackTriggerTime = 0;
-#define RACK_LOCKOUT_MS 20000 // 20-second refractory lockout between games to prevent cheating/flicking
+#define RACK_LOCKOUT_MS 120000UL // 2-minute refractory lockout between games to prevent cheating/flicking
 
 // Offline event spooling queue
 struct QueuedRackEvent {
@@ -335,8 +392,17 @@ struct QueuedRackEvent {
 uint32_t bootCount = 1;
 uint32_t eventSeq = 0;
 bool littleFsReady = false;
+int lastCloudHttpCode = 0;
+String lastCloudStatus = "IDLE";
+String cloudTableName = "";
+long cloudPricePerGame = 500;
+String cloudCurrency = "NGN";
+bool cloudMaintenanceLocked = false;
+bool cloudOtaPending = false;
+String cloudOtaTargetVersion = "";
+String cloudOtaUrl = "";
 
-#define MAX_OFFLINE_QUEUE 100
+#define MAX_OFFLINE_QUEUE 30
 QueuedRackEvent offlineQueue[MAX_OFFLINE_QUEUE];
 int offlineQueueCount = 0;
 void queueOfflineEvent(const char* eventType, const char* cardUid);
@@ -391,34 +457,15 @@ void loadCredentials() {
     guiUsername[16] = '\0';
     for (int i = 0; i < 16; i++) guiPassword[i]    = EEPROM.read(ADDR_GUI_PASS + i);
     guiPassword[16] = '\0';
-
-    // Load Optional Cloud Sync URL (preserves hardcoded default if EEPROM slot is blank)
-    char eepromCloud[160];
-    for (int i = 0; i < 159; i++) eepromCloud[i] = EEPROM.read(ADDR_CLOUD_URL + i);
-    eepromCloud[159] = '\0';
-    if ((uint8_t)eepromCloud[0] != 0xFF && strlen(eepromCloud) >= 8) {
-      strncpy(cloudApiUrl, eepromCloud, sizeof(cloudApiUrl) - 1);
-      cloudApiUrl[159] = '\0';
-    }
-
-    // Load Optional Cloud Device Token
-    for (int i = 0; i < 63; i++) cloudDeviceToken[i] = EEPROM.read(ADDR_CLOUD_TOKEN + i);
-    cloudDeviceToken[63] = '\0';
-    if ((uint8_t)cloudDeviceToken[0] == 0xFF || strlen(cloudDeviceToken) == 0) {
-      strcpy(cloudDeviceToken, "smarthive_table_secret_2026");
-    }
-
-    Serial.println("[EEPROM] Credentials loaded successfully");
+    Serial.println(F("[EEPROM] Credentials loaded successfully"));
   } else {
     // Initial configuration: prompt setup via AP without personal defaults
     routerSSID[0] = '\0';
     routerPassword[0] = '\0';
     strcpy(guiUsername, "admin");
     strcpy(guiPassword, "admin");
-    cloudApiUrl[0] = '\0'; // Empty by default = pure standalone operation
-    strcpy(cloudDeviceToken, "smarthive_table_secret_2026");
     saveCredentials();
-    Serial.println("[EEPROM] First boot: initialized default standalone V1.0 configuration");
+    Serial.println(F("[EEPROM] First boot: initialized default admin credentials"));
   }
 
   byte ka = EEPROM.read(ADDR_KEEPALIVE);
@@ -432,11 +479,18 @@ void loadCredentials() {
     EEPROM.commit();
   }
   Serial.printf("[KEEPALIVE] Power bank keep-alive initialized: %s\n", keepAliveEnabled ? "ENABLED" : "DISABLED");
-  if (strlen(cloudApiUrl) >= 8) {
-    Serial.printf("[CLOUD] Configured sync endpoint: %s\n", cloudApiUrl);
+
+  // Load configured SnookaHub Table Node ID (Default: unique chip-derived snooker_<chipId>)
+  char storedDevId[32];
+  for (int i = 0; i < 31; i++) storedDevId[i] = EEPROM.read(ADDR_DEVICE_ID + i);
+  storedDevId[31] = '\0';
+  if (strlen(storedDevId) > 0 && (byte)storedDevId[0] != 0xFF && isPrintable(storedDevId[0])) {
+    strncpy(deviceId, storedDevId, sizeof(deviceId) - 1);
+    deviceId[sizeof(deviceId) - 1] = '\0';
   } else {
-    Serial.println("[CLOUD] Mode: STANDALONE (Local operation, no external cloud sync)");
+    snprintf(deviceId, sizeof(deviceId), "snooker_%06x", getChipId());
   }
+  Serial.printf("[SNOOKAHUB] Bound to Cloud Table Node ID: %s\n", deviceId);
   loadSavedWiFi();
 }
 
@@ -452,12 +506,6 @@ void saveCredentials() {
 
   for (int i = 0; i < 16; i++) EEPROM.write(ADDR_GUI_PASS + i, guiPassword[i]);
   EEPROM.write(ADDR_GUI_PASS + 16, 0);
-
-  for (int i = 0; i < 159; i++) EEPROM.write(ADDR_CLOUD_URL + i, cloudApiUrl[i]);
-  EEPROM.write(ADDR_CLOUD_URL + 159, 0);
-
-  for (int i = 0; i < 63; i++) EEPROM.write(ADDR_CLOUD_TOKEN + i, cloudDeviceToken[i]);
-  EEPROM.write(ADDR_CLOUD_TOKEN + 63, 0);
 
   EEPROM.write(ADDR_FLAG, INIT_FLAG);
   EEPROM.commit();
@@ -623,6 +671,8 @@ void updateWiFiReconnect() {
     wifiScanActive = false;
     Serial.printf("\n[WIFI] Connected to '%s'! IP: %s (RSSI: %d dBm) [Zero Reboots]\n",
                   WiFi.SSID().c_str(), WiFi.localIP().toString().c_str(), WiFi.RSSI());
+    appendDeviceLog("INFO", "WIFI", "Connected " + WiFi.SSID() + " IP=" + WiFi.localIP().toString() + " RSSI=" + String(WiFi.RSSI()) + "dBm");
+    lastCloudSyncAttempt = millis() - 3000; // Wait ~2s for DHCP/ARP/DNS to settle before TLS sync
 
     // Sync active SSID with primary configuration
     if (WiFi.SSID().length() > 0 && String(routerSSID) != WiFi.SSID()) {
@@ -643,7 +693,8 @@ void updateWiFiReconnect() {
   // 2. Connection dropped (e.g. router rebooted or power cut)!
   if (!currentlyConnected && lastWiFiConnectedStatus) {
     lastWiFiConnectedStatus = false;
-    Serial.println("\n[WIFI] Connection dropped! Auto-reconnecting without reboot...");
+    Serial.println(F("\n[WIFI] Connection dropped! Auto-reconnecting without reboot..."));
+    appendDeviceLog("WARN", "WIFI", "Connection dropped; auto-reconnecting");
     if (strlen(routerSSID) > 0) {
       WiFi.disconnect(false, false); // Keep SoftAP alive
       WiFi.begin(routerSSID, routerPassword);
@@ -660,7 +711,7 @@ void updateWiFiReconnect() {
   if (wifiConnecting) {
     if (millis() - wifiConnectAttemptStart > 12000) {
       wifiConnecting = false;
-      Serial.println("[WIFI] Initial attempt timed out. Scanning for known saved networks in the air...");
+      Serial.println(F("[WIFI] Initial attempt timed out. Scanning for known saved networks in the air..."));
     } else {
       return;
     }
@@ -720,7 +771,74 @@ void updateWiFiReconnect() {
   }
 }
 
-// ==================== AUTH GUARD ====================
+// ==================== AUTH GUARD (SESSION COOKIE + LOGIN PAGE) ====================
+#define MAX_AUTH_SESSIONS 4
+#define SESSION_TTL_MS    (12UL * 3600UL * 1000UL) // 12-hour session expiry
+
+struct AuthSession {
+  char token[17]; // 16 hex chars + null
+  unsigned long lastSeen;
+};
+
+AuthSession authSessions[MAX_AUTH_SESSIONS];
+
+void invalidateAllSessions() {
+  for (int i = 0; i < MAX_AUTH_SESSIONS; i++) {
+    authSessions[i].token[0] = '\0';
+    authSessions[i].lastSeen = 0;
+  }
+}
+
+String createAuthSession() {
+  int slot = 0;
+  unsigned long oldest = 0xFFFFFFFFUL;
+  for (int i = 0; i < MAX_AUTH_SESSIONS; i++) {
+    if (authSessions[i].token[0] == '\0') {
+      slot = i;
+      break;
+    }
+    if (authSessions[i].lastSeen < oldest) {
+      oldest = authSessions[i].lastSeen;
+      slot = i;
+    }
+  }
+  uint32_t r1 = esp_random();
+  uint32_t r2 = esp_random();
+  snprintf(authSessions[slot].token, sizeof(authSessions[slot].token), "%08x%08x", r1, r2);
+  authSessions[slot].lastSeen = millis();
+  return String(authSessions[slot].token);
+}
+
+String extractSessionToken() {
+  if (!server.hasHeader("Cookie")) return "";
+  String cookie = server.header("Cookie");
+  int idx = cookie.indexOf("SMP_SESSION=");
+  if (idx < 0) return "";
+  int start = idx + 12;
+  int end = cookie.indexOf(';', start);
+  String tok = (end < 0) ? cookie.substring(start) : cookie.substring(start, end);
+  tok.trim();
+  return tok;
+}
+
+bool isSessionValid() {
+  String tok = extractSessionToken();
+  if (tok.length() != 16) return false;
+  unsigned long now = millis();
+  for (int i = 0; i < MAX_AUTH_SESSIONS; i++) {
+    if (authSessions[i].token[0] != '\0' && tok.equals(authSessions[i].token)) {
+      if (now - authSessions[i].lastSeen < SESSION_TTL_MS) {
+        authSessions[i].lastSeen = now;
+        return true;
+      } else {
+        authSessions[i].token[0] = '\0';
+        return false;
+      }
+    }
+  }
+  return false;
+}
+
 bool isSoftAPClient() {
   IPAddress clientIP = server.client().remoteIP();
   IPAddress apIP = WiFi.softAPIP();
@@ -729,68 +847,143 @@ bool isSoftAPClient() {
 }
 
 bool requireAuth() {
-  // If the client is connected directly to the hardware's WPA2-protected Access Point (192.168.4.x),
-  // allow access so mobile captive portals (Android CaptivePortalLogin & iOS CNA) can display the dashboard
-  // without failing on HTTP 401 Basic Auth prompts (which break mobile captive network detection).
-  if (isSoftAPClient()) {
+  if (isSessionValid()) {
     return true;
   }
-  if (!server.authenticate(guiUsername, guiPassword)) {
-    server.requestAuthentication(BASIC_AUTH, "Smarthive_Pool_Hub", "Authentication Required");
-    return false;
+  // Allow HTTP Basic Auth fallback for API/automation clients (e.g. curl / Apple Shortcuts)
+  if (server.hasHeader("Authorization") && server.authenticate(guiUsername, guiPassword)) {
+    return true;
   }
-  return true;
+  if (server.uri().startsWith("/api/")) {
+    server.send(401, "application/json", "{\"error\":\"unauthorized\",\"message\":\"Login required\"}");
+  } else {
+    server.sendHeader("Location", "/login", true);
+    server.send(302, "text/plain", "");
+  }
+  return false;
+}
+
+void handleLoginPage() {
+  if (isSessionValid()) {
+    server.sendHeader("Location", "/", true);
+    server.send(302, "text/plain", "");
+    return;
+  }
+  server.send_P(200, "text/html", PAGE_LOGIN);
+}
+
+void handleLoginPost() {
+  String user = server.arg("username");
+  String pass = server.arg("password");
+  user.trim();
+  if (user.equals(guiUsername) && pass.equals(guiPassword)) {
+    String tok = createAuthSession();
+    server.sendHeader("Set-Cookie", "SMP_SESSION=" + tok + "; Path=/; HttpOnly; SameSite=Lax");
+    server.send(200, "application/json", "{\"ok\":true}");
+    Serial.printf("[AUTH] Admin '%s' signed in from %s\n", user.c_str(), server.client().remoteIP().toString().c_str());
+  } else {
+    Serial.printf("[AUTH] Failed login attempt for '%s' from %s\n", user.c_str(), server.client().remoteIP().toString().c_str());
+    server.send(401, "application/json", "{\"ok\":false,\"message\":\"Invalid username or password.\"}");
+  }
+}
+
+void handleLogout() {
+  String tok = extractSessionToken();
+  for (int i = 0; i < MAX_AUTH_SESSIONS; i++) {
+    if (tok.length() == 16 && tok.equals(authSessions[i].token)) {
+      authSessions[i].token[0] = '\0';
+      authSessions[i].lastSeen = 0;
+    }
+  }
+  server.sendHeader("Set-Cookie", "SMP_SESSION=deleted; Path=/; Max-Age=0; HttpOnly; SameSite=Lax");
+  if (server.uri().startsWith("/api/")) {
+    server.send(200, "application/json", "{\"ok\":true}");
+  } else {
+    server.sendHeader("Location", "/login", true);
+    server.send(302, "text/plain", "");
+  }
 }
 
 // ==================== HARDWARE RGB LED STATUS FEEDBACK ====================
-void setRGB(bool red, bool green) {
+bool buzzerPulseActive = false;
+unsigned long buzzerPulseStartMs = 0;
+unsigned long buzzerPulseDurationMs = 0;
+
+void startBuzzerPulse(unsigned long durationMs) {
+  buzzerPulseActive = true;
+  buzzerPulseStartMs = millis();
+  buzzerPulseDurationMs = durationMs;
+  digitalWrite(BUZZER_PIN, HIGH);
+}
+
+void updateBuzzer() {
+  if (buzzerPulseActive && (millis() - buzzerPulseStartMs >= buzzerPulseDurationMs)) {
+    digitalWrite(BUZZER_PIN, LOW);
+    buzzerPulseActive = false;
+  }
+}
+
+void beepFeedback(int count, int onMs, int offMs) {
+  buzzerPulseActive = false;
+  for (int i = 0; i < count; i++) {
+    digitalWrite(BUZZER_PIN, HIGH);
+    delay(onMs);
+    digitalWrite(BUZZER_PIN, LOW);
+    if (i < count - 1 && offMs > 0) delay(offMs);
+  }
+}
+
+void setRGB(bool red, bool green, bool blue) {
 #if RGB_COMMON_CATHODE
-  digitalWrite(LED_RED_PIN, red ? HIGH : LOW);
+  digitalWrite(LED_RED_PIN,   red   ? HIGH : LOW);
   digitalWrite(LED_GREEN_PIN, green ? HIGH : LOW);
+  digitalWrite(LED_BLUE_PIN,  blue  ? HIGH : LOW);
 #else
-  digitalWrite(LED_RED_PIN, red ? LOW : HIGH);
+  digitalWrite(LED_RED_PIN,   red   ? LOW : HIGH);
   digitalWrite(LED_GREEN_PIN, green ? LOW : HIGH);
+  digitalWrite(LED_BLUE_PIN,  blue  ? LOW : HIGH);
 #endif
 }
 
 void updateLED() {
   unsigned long now = millis();
 
-  // 0. Maintenance Locked: Slow Warning Red Pulse
-  if (isMaintenanceLocked) {
-    bool redPulse = ((now / 600) % 2 == 0);
-    setRGB(redPulse, false);
-    return;
-  }
-
-  // 1. Table Unlocked / Authorized Card Detected: SOLID GREEN!
-  // Stays bright solid green while the servo unlocks, holds the ball gate open, and returns
+  // 1. Table Unlocked / Authorized Card Accepted: RAPID GREEN BLINK!
+  // Blinks green rapidly (100ms on / 100ms off) while the servo unlocks, holds the ball gate open, and returns
   if (servoUnlocked || servoState != SERVO_IDLE_DETACHED) {
-    setRGB(false, true); // Solid Green ON, Red OFF
+    bool rapidGreen = ((now / 100) % 2 == 0); // 5Hz rapid green blink
+    setRGB(false, rapidGreen, false);
     return;
   }
 
-  // 2. Reader Armed in Programming Mode: Amber / Yellow pulse (Red + Green both active)
+  // 2. Multi-Rack Stress Test / Cloud OTA Active: Cyan pulse (Green + Blue)
+  if (stressTestActive || cloudOtaPending) {
+    bool cyanPulse = ((now / 200) % 2 == 0);
+    setRGB(false, cyanPulse, cyanPulse);
+    return;
+  }
+
+  // 3. Reader Armed in Programming Mode: Amber / Yellow pulse (Red + Green)
   if (rfidWritePending) {
     bool armedPulse = ((now / 250) % 2 == 0); // 4Hz amber pulse
-    setRGB(armedPulse, armedPulse);
+    setRGB(armedPulse, armedPulse, false);
     return;
   }
   
-  // 3. Online Heartbeat (Connected to Router): Green pulse every 2.5s, Red OFF
+  // 4. Online Heartbeat (Connected to Router): Green pulse every 2.5s
   if (WiFi.status() == WL_CONNECTED) {
     unsigned long phase = now % 2500;
-    setRGB(false, phase < 60);
+    setRGB(false, phase < 60, false);
     return;
   }
   
-  // 4. Offline / SoftAP / Connecting Mode
+  // 5. Offline / SoftAP / Wi-Fi Connecting Mode: Gentle Blue blink (reserves Red strictly for errors/denials)
   unsigned long interval = (strlen(routerSSID) > 0) ? 500 : 800;
   if (now - lastLedToggle >= interval) {
     lastLedToggle = now;
     ledState = !ledState;
   }
-  setRGB(ledState, false); // Gentle Red blink, Green OFF
+  setRGB(false, false, ledState);
 }
 
 // ==================== CAPTIVE PORTAL HANDLER ====================
@@ -799,7 +992,7 @@ void handleNotFound() {
   String apIp = WiFi.softAPIP().toString();
 
   // If request is not targeted directly at our AP IP or mDNS hostname, redirect to captive portal landing
-  if (host != apIp && host != "smarthive.local" && host != (apIp + ":80") && host != "smarthive.local:80") {
+  if (host != apIp && host != "nodemcu.local" && host != (apIp + ":80") && host != "nodemcu.local:80") {
     server.sendHeader("Location", String("http://") + apIp + "/", true);
     server.send(302, "text/plain", "");
     return;
@@ -853,12 +1046,22 @@ void handleAPI() {
   json += "],";
   json += "\"client_ip\":\"" + escapeJson(server.client().remoteIP().toString()) + "\",";
   json += "\"free_heap\":" + String(ESP.getFreeHeap()) + ",";
-  json += "\"heap_frag\":0,";
+  json += "\"heap_frag\":" + String(0) + ",";
   json += "\"uptime_secs\":" + String(millis() / 1000) + ",";
   json += "\"cpu_freq\":" + String(ESP.getCpuFreqMHz()) + ",";
   json += "\"chip_id\":\"" + String(getChipId(), HEX) + "\",";
   json += "\"game_count\":" + String(sessionRackCount) + ",";
   json += "\"button_count\":" + String(sessionRackCount) + ",";
+  json += "\"offline_queue_count\":" + String(offlineQueueCount) + ",";
+  json += "\"authorized_cards_count\":" + String(authorizedCardsCount) + ",";
+  json += "\"table_name\":\"" + escapeJson(cloudTableName) + "\",";
+  json += "\"price_per_game\":" + String(cloudPricePerGame) + ",";
+  json += "\"currency\":\"" + escapeJson(cloudCurrency) + "\",";
+  json += "\"maintenance_locked\":" + String(cloudMaintenanceLocked ? "true" : "false") + ",";
+  json += "\"boot_count\":" + String(bootCount) + ",";
+  json += "\"firmware_version\":\"" + String(FIRMWARE_VERSION) + "\",";
+  json += "\"last_cloud_code\":" + String(lastCloudHttpCode) + ",";
+  json += "\"last_cloud_status\":\"" + escapeJson(lastCloudStatus) + "\",";
   json += "\"last_trigger\":\"" + escapeJson(lastTriggerSource) + "\",";
   json += "\"last_card_uid\":\"" + escapeJson(lastScannedUid) + "\",";
   json += "\"staff_name\":\"" + escapeJson(lastStaffName) + "\",";
@@ -867,13 +1070,19 @@ void handleAPI() {
   json += "\"rc522_version\":\"0x" + String(rc522FirmwareVersion, HEX) + "\",";
   json += "\"rc522_connected\":" + String((rc522FirmwareVersion != 0x00 && rc522FirmwareVersion != 0xFF) ? "true" : "false") + ",";
   json += "\"servo_state\":\"" + String(servoUnlocked ? "UNLOCKED" : "LOCKED") + "\",";
-  json += "\"keepalive_enabled\":" + String(keepAliveEnabled ? "true" : "false") + ",";
-  json += "\"offline_queue_count\":" + String(offlineQueueCount) + ",";
-  json += "\"authorized_cards_count\":" + String(authorizedCardsCount) + ",";
-  json += "\"boot_count\":" + String(bootCount) + ",";
-  json += "\"firmware_version\":\"" CURRENT_FIRMWARE_VERSION "\",";
-  json += "\"cloud_configured\":" + String(strlen(cloudApiUrl) >= 8 ? "true" : "false") + ",";
-  json += "\"cloud_url\":\"" + escapeJson(String(cloudApiUrl)) + "\"";
+  json += "\"servo_start_angle\":" + String(servoStartAngle) + ",";
+  json += "\"servo_end_angle\":" + String(servoEndAngle) + ",";
+  json += "\"servo_hold_sec\":" + String(servoHoldSec) + ",";
+  json += "\"stress_active\":" + String(stressTestActive ? "true" : "false") + ",";
+  json += "\"stress_done\":" + String(stressTestDone) + ",";
+  json += "\"stress_total\":" + String(stressTestTotal) + ",";
+  json += "\"sim_enabled\":" + String(simEnabled ? "true" : "false") + ",";
+  json += "\"sim_apn\":\"" + escapeJson(String(simApn)) + "\",";
+  json += "\"sim_relay_url\":\"" + escapeJson(String(simRelayUrl)) + "\",";
+  json += "\"sim_ready\":" + String(simModemReady ? "true" : "false") + ",";
+  json += "\"sim_csq\":" + String(simSignalCsq) + ",";
+  json += "\"cloud_transport\":\"" + activeCloudTransport + "\",";
+  json += "\"keepalive_enabled\":" + String(keepAliveEnabled ? "true" : "false");
   json += "}";
 
   server.send(200, "application/json", json);
@@ -948,7 +1157,7 @@ void loadDailyRecords() {
     EEPROM.write(SNOOKER_FLAG_ADDR, SNOOKER_FLAG_VAL);
     EEPROM.write(ADDR_HIST_COUNT, 0);
     EEPROM.commit();
-    Serial.println("[REPORTS] Initialized fresh daily records schema in EEPROM");
+    Serial.println(F("[REPORTS] Initialized fresh daily records schema in EEPROM"));
   }
 }
 
@@ -1051,7 +1260,7 @@ void handleReportsClear() {
   dailyRecordCount = 0;
   saveDailyRecords();
   server.send(200, "application/json", "{\"status\":\"ok\",\"message\":\"reports_cleared\"}");
-  Serial.println("[REPORTS] Daily reports history manually cleared via Web UI");
+  Serial.println(F("[REPORTS] Daily reports history manually cleared via Web UI"));
 }
 
 // ==================== MIFARE CLASSIC RFID CARD READ / WRITE ====================
@@ -1187,6 +1396,139 @@ void readStaffDataFromCard(String& outName, String& outId) {
   }
 }
 
+void processCloudSyncResponse(const String& json) {
+  updateAuthorizedCardsFromJson(json);
+  updateRfidWriteCmdFromJson(json);
+
+  // 1. Sync system clock from serverEpoch (works even when UDP NTP port 123 is blocked)
+  int epochPos = json.indexOf("\"serverEpoch\"");
+  if (epochPos != -1) {
+    int colon = json.indexOf(":", epochPos);
+    if (colon != -1) {
+      long long srvEpoch = strtoll(json.substring(colon + 1).c_str(), NULL, 10);
+      if (srvEpoch > 1700000000LL) {
+        struct timeval tv;
+        tv.tv_sec = (time_t)srvEpoch;
+        tv.tv_usec = 0;
+        settimeofday(&tv, NULL);
+      }
+    }
+  }
+
+  // 2. Cache table metadata & maintenance lock state
+  int tblPos = json.indexOf("\"tableName\"");
+  if (tblPos != -1) {
+    int q1 = json.indexOf("\"", json.indexOf(":", tblPos));
+    int q2 = (q1 != -1) ? json.indexOf("\"", q1 + 1) : -1;
+    if (q1 != -1 && q2 != -1) cloudTableName = json.substring(q1 + 1, q2);
+  }
+  int pricePos = json.indexOf("\"pricePerGame\"");
+  if (pricePos != -1) {
+    int colon = json.indexOf(":", pricePos);
+    if (colon != -1) {
+      long p = atol(json.substring(colon + 1).c_str());
+      if (p > 0) cloudPricePerGame = p;
+    }
+  }
+  int curPos = json.indexOf("\"currency\"");
+  if (curPos != -1) {
+    int q1 = json.indexOf("\"", json.indexOf(":", curPos));
+    int q2 = (q1 != -1) ? json.indexOf("\"", q1 + 1) : -1;
+    if (q1 != -1 && q2 != -1) cloudCurrency = json.substring(q1 + 1, q2);
+  }
+  if (json.indexOf("\"maintenanceLocked\":true") != -1) {
+    cloudMaintenanceLocked = true;
+  } else if (json.indexOf("\"maintenanceLocked\":false") != -1) {
+    cloudMaintenanceLocked = false;
+  }
+
+  // 3. Handle one-shot remote unlock command from Dashboard
+  int unlPos = json.indexOf("\"unlockCmd\"");
+  if (unlPos != -1) {
+    int uStart = json.indexOf("{", unlPos);
+    int uEnd = (uStart != -1) ? json.indexOf("}", uStart) : -1;
+    if (uStart != -1 && uEnd != -1) {
+      String uObj = json.substring(uStart, uEnd + 1);
+      if (uObj.indexOf("\"pending\":true") != -1) {
+        String staff = "Cloud Remote";
+        int sPos = uObj.indexOf("\"staffName\"");
+        if (sPos != -1) {
+          int q1 = uObj.indexOf("\"", uObj.indexOf(":", sPos));
+          int q2 = (q1 != -1) ? uObj.indexOf("\"", q1 + 1) : -1;
+          if (q1 != -1 && q2 != -1 && q2 > q1 + 1) staff = uObj.substring(q1 + 1, q2);
+        }
+        Serial.printf("[CLOUD-UNLOCK] Remote unlock requested by %s!\n", staff.c_str());
+        lastTriggerSource = "Cloud (" + staff + ")";
+        lastStaffName = staff;
+        lastStaffId = "CLOUD";
+        sessionRackCount++;
+        saveRackCounter();
+        recordRackCount();
+        triggerServoDoorLock();
+        queueOfflineEvent("remote_unlock", "");
+      }
+    }
+  }
+
+  // 4. Handle pending OTA firmware update command
+  int otaPos = json.indexOf("\"otaCmd\"");
+  if (otaPos != -1) {
+    int oStart = json.indexOf("{", otaPos);
+    int oEnd = (oStart != -1) ? json.indexOf("}", oStart) : -1;
+    if (oStart != -1 && oEnd != -1) {
+      String oObj = json.substring(oStart, oEnd + 1);
+      if (oObj.indexOf("\"pending\":true") != -1) {
+        int vPos = oObj.indexOf("\"targetVersion\"");
+        int uPos = oObj.indexOf("\"firmwareUrl\"");
+        String tVer = "";
+        String fUrl = "";
+        if (vPos != -1) {
+          int q1 = oObj.indexOf("\"", oObj.indexOf(":", vPos));
+          int q2 = (q1 != -1) ? oObj.indexOf("\"", q1 + 1) : -1;
+          if (q1 != -1 && q2 != -1) tVer = oObj.substring(q1 + 1, q2);
+        }
+        if (uPos != -1) {
+          int q1 = oObj.indexOf("\"", oObj.indexOf(":", uPos));
+          int q2 = (q1 != -1) ? oObj.indexOf("\"", q1 + 1) : -1;
+          if (q1 != -1 && q2 != -1) fUrl = oObj.substring(q1 + 1, q2);
+        }
+        if (fUrl.length() > 8 && tVer != FIRMWARE_VERSION) {
+          cloudOtaTargetVersion = tVer;
+          cloudOtaUrl = fUrl;
+          cloudOtaPending = true;
+          Serial.printf("[CLOUD-OTA] Update queued: %s -> %s\n", tVer.c_str(), fUrl.c_str());
+        }
+      }
+    }
+  }
+}
+
+void performCloudOtaIfPending() {
+  if (!cloudOtaPending || WiFi.status() != WL_CONNECTED || servoState != SERVO_IDLE_DETACHED) return;
+  cloudOtaPending = false;
+  Serial.printf("[CLOUD-OTA] Starting OTA download from: %s\n", cloudOtaUrl.c_str());
+
+  httpUpdate.setLedPin(LED_BUILTIN, HIGH);
+  httpUpdate.setFollowRedirects(HTTPC_FORCE_FOLLOW_REDIRECTS);
+  httpUpdate.rebootOnUpdate(true);
+  t_httpUpdate_return ret;
+  if (cloudOtaUrl.startsWith("https://")) {
+    WiFiClientSecure otaClient;
+    otaClient.setInsecure();
+    otaClient.setTimeout(15000);
+    ret = httpUpdate.update(otaClient, cloudOtaUrl);
+  } else {
+    WiFiClient otaClient;
+    ret = httpUpdate.update(otaClient, cloudOtaUrl);
+  }
+
+  if (ret == HTTP_UPDATE_FAILED) {
+    String errMsg = httpUpdate.getLastErrorString();
+    Serial.printf("[CLOUD-OTA] Failed (%d): %s\n", httpUpdate.getLastError(), errMsg.c_str());
+    sendCloudEvent("ota_failed", errMsg.substring(0, 60).c_str());
+  }
+}
+
 void handleCardWrite() {
   String name = server.arg("name");
   String id = server.arg("id");
@@ -1222,7 +1564,7 @@ void handleCardWriteStatus() {
     rfidWritePending = false;
     rfidWriteStatus = "ERROR";
     rfidWriteMessage = "Programming timed out. No card detected within 25 seconds.";
-    Serial.println("[RC522-WRITE] Session timed out");
+    Serial.println(F("[RC522-WRITE] Session timed out"));
   }
 
   String json = "{";
@@ -1241,7 +1583,7 @@ void handleCardWriteCancel() {
   rfidWritePending = false;
   rfidWriteStatus = "IDLE";
   rfidWriteMessage = "Programming cancelled by user.";
-  Serial.println("[RC522-WRITE] Card programming cancelled");
+  Serial.println(F("[RC522-WRITE] Card programming cancelled"));
   server.send(200, "application/json", "{\"status\":\"ok\",\"mode\":\"cancelled\"}");
 }
 
@@ -1291,27 +1633,28 @@ bool isCardAuthorized(const String& uid, String& outName, String& outId) {
 }
 
 void loadAuthorizedCards() {
-  if (EEPROM.read(ADDR_AUTH_CARDS_FLAG) == AUTH_CARDS_FLAG_VAL) {
-    uint8_t c = EEPROM.read(ADDR_AUTH_CARDS_COUNT);
-    if (c > MAX_PERSISTED_AUTH_CARDS) c = 0;
-    authorizedCardsCount = c;
-    for (uint8_t i = 0; i < c; i++) {
-      EEPROM.get(ADDR_AUTH_CARDS_START + (i * sizeof(AuthorizedCardCache)), authorizedCardsList[i]);
-      authorizedCardsList[i].uid[sizeof(authorizedCardsList[i].uid) - 1] = '\0';
-      authorizedCardsList[i].name[sizeof(authorizedCardsList[i].name) - 1] = '\0';
-      authorizedCardsList[i].id[sizeof(authorizedCardsList[i].id) - 1] = '\0';
-      authorizedCardsList[i].role[sizeof(authorizedCardsList[i].role) - 1] = '\0';
+  byte flag = EEPROM.read(ADDR_AUTH_CARDS_FLAG);
+  if (flag == AUTH_CARDS_FLAG_VAL) {
+    uint8_t count = EEPROM.read(ADDR_AUTH_CARDS_COUNT);
+    if (count > MAX_PERSISTED_AUTH_CARDS) count = 0;
+    for (uint8_t i = 0; i < count; i++) {
+      int base = ADDR_AUTH_CARDS_START + (i * sizeof(AuthorizedCardCache));
+      EEPROM.get(base, authorizedCardsList[i]);
     }
+    authorizedCardsCount = count;
     Serial.printf("[AUTH-CARDS] Loaded %d cached authorized cards from EEPROM\n", authorizedCardsCount);
+  } else {
+    authorizedCardsCount = 0;
   }
 }
 
 void saveAuthorizedCards() {
+  uint8_t countToSave = (authorizedCardsCount > MAX_PERSISTED_AUTH_CARDS) ? MAX_PERSISTED_AUTH_CARDS : (uint8_t)authorizedCardsCount;
   EEPROM.write(ADDR_AUTH_CARDS_FLAG, AUTH_CARDS_FLAG_VAL);
-  uint8_t persistCount = (authorizedCardsCount > MAX_PERSISTED_AUTH_CARDS) ? MAX_PERSISTED_AUTH_CARDS : (uint8_t)authorizedCardsCount;
-  EEPROM.write(ADDR_AUTH_CARDS_COUNT, persistCount);
-  for (uint8_t i = 0; i < persistCount; i++) {
-    EEPROM.put(ADDR_AUTH_CARDS_START + (i * sizeof(AuthorizedCardCache)), authorizedCardsList[i]);
+  EEPROM.write(ADDR_AUTH_CARDS_COUNT, countToSave);
+  for (uint8_t i = 0; i < countToSave; i++) {
+    int base = ADDR_AUTH_CARDS_START + (i * sizeof(AuthorizedCardCache));
+    EEPROM.put(base, authorizedCardsList[i]);
   }
   EEPROM.commit();
 }
@@ -1323,9 +1666,7 @@ void updateAuthorizedCardsFromJson(const String& json) {
   if (arrayEnd == -1) return;
 
   String cardsBlock = json.substring(arrayStart + 18, arrayEnd);
-  AuthorizedCardCache prevCards[MAX_AUTHORIZED_CARDS];
-  int prevCount = authorizedCardsCount;
-  memcpy(prevCards, authorizedCardsList, sizeof(prevCards));
+  AuthorizedCardCache newList[MAX_AUTHORIZED_CARDS];
   int count = 0;
   int pos = 0;
 
@@ -1352,11 +1693,11 @@ void updateAuthorizedCardsFromJson(const String& json) {
     String role = extractVal("role");
 
     if (uid.length() > 0) {
-      memset(&authorizedCardsList[count], 0, sizeof(AuthorizedCardCache));
-      strncpy(authorizedCardsList[count].uid, uid.c_str(), sizeof(authorizedCardsList[count].uid) - 1);
-      strncpy(authorizedCardsList[count].name, name.c_str(), sizeof(authorizedCardsList[count].name) - 1);
-      strncpy(authorizedCardsList[count].id, id.c_str(), sizeof(authorizedCardsList[count].id) - 1);
-      strncpy(authorizedCardsList[count].role, role.c_str(), sizeof(authorizedCardsList[count].role) - 1);
+      memset(&newList[count], 0, sizeof(AuthorizedCardCache));
+      strncpy(newList[count].uid, uid.c_str(), sizeof(newList[count].uid) - 1);
+      strncpy(newList[count].name, name.c_str(), sizeof(newList[count].name) - 1);
+      strncpy(newList[count].id, id.c_str(), sizeof(newList[count].id) - 1);
+      strncpy(newList[count].role, role.c_str(), sizeof(newList[count].role) - 1);
       count++;
     }
 
@@ -1364,49 +1705,75 @@ void updateAuthorizedCardsFromJson(const String& json) {
   }
 
   if (count > 0 || cardsBlock.indexOf("{") == -1) {
+    bool changed = (count != authorizedCardsCount);
+    if (!changed && count > 0) {
+      if (memcmp(authorizedCardsList, newList, count * sizeof(AuthorizedCardCache)) != 0) {
+        changed = true;
+      }
+    }
+    memcpy(authorizedCardsList, newList, count * sizeof(AuthorizedCardCache));
     authorizedCardsCount = count;
-    Serial.printf("[AUTH-CARDS] Synced %d authorized cards from Cloud.\n", authorizedCardsCount);
-    if (authorizedCardsCount != prevCount || memcmp(prevCards, authorizedCardsList, authorizedCardsCount * sizeof(AuthorizedCardCache)) != 0) {
+    if (changed) {
       saveAuthorizedCards();
+      Serial.printf("[AUTH-CARDS] Synced & cached %d authorized cards to EEPROM.\n", authorizedCardsCount);
     }
   }
 }
 
 void updateRfidWriteCmdFromJson(const String& json) {
-  int cmdPos = json.indexOf("\"rfidWriteCmd\":");
+  int cmdPos = json.indexOf("\"rfidWriteCmd\"");
   if (cmdPos == -1) return;
-  int objStart = json.indexOf("{", cmdPos);
+  int colonPos = json.indexOf(":", cmdPos);
+  if (colonPos == -1) return;
+  int objStart = json.indexOf("{", colonPos);
   if (objStart == -1) return;
   int objEnd = json.indexOf("}", objStart);
   if (objEnd == -1) return;
 
   String cmdObj = json.substring(objStart, objEnd + 1);
 
-  bool arm = (cmdObj.indexOf("\"arm\":true") != -1);
+  bool arm = (cmdObj.indexOf("\"arm\":true") != -1) ||
+             (cmdObj.indexOf("\"arm\": true") != -1) ||
+             (cmdObj.indexOf("\"arm\":1") != -1) ||
+             (cmdObj.indexOf("\"arm\": 1") != -1);
+
   if (arm) {
     auto extractVal = [&](const char* key) -> String {
-      int k = cmdObj.indexOf(String("\"") + key + "\":\"");
+      int k = cmdObj.indexOf(String("\"") + key + "\"");
       if (k == -1) return "";
-      int vStart = k + strlen(key) + 4;
-      int vEnd = cmdObj.indexOf("\"", vStart);
+      int colon = cmdObj.indexOf(":", k);
+      if (colon == -1) return "";
+      int vStart = cmdObj.indexOf("\"", colon);
+      if (vStart == -1) return "";
+      int vEnd = cmdObj.indexOf("\"", vStart + 1);
       if (vEnd == -1) return "";
-      return cmdObj.substring(vStart, vEnd);
+      return cmdObj.substring(vStart + 1, vEnd);
     };
 
     String name = extractVal("staffName");
     String id = extractVal("staffId");
+    name.trim();
+    id.trim();
+    if (id.length() == 0) id = "STAFF";
 
-    if (name.length() > 0 && id.length() > 0) {
+    if (name.length() > 0) {
       if (!rfidWritePending || strcmp(pendingStaffName, name.c_str()) != 0 || strcmp(pendingStaffId, id.c_str()) != 0) {
-        strncpy(pendingStaffName, name.c_str(), 15);
-        pendingStaffName[15] = '\0';
-        strncpy(pendingStaffId, id.c_str(), 15);
-        pendingStaffId[15] = '\0';
+        strncpy(pendingStaffName, name.c_str(), 16);
+        pendingStaffName[16] = '\0';
+        strncpy(pendingStaffId, id.c_str(), 16);
+        pendingStaffId[16] = '\0';
         rfidWritePending = true;
         rfidWriteArmTime = millis();
         rfidWriteStatus = "WAITING_FOR_CARD";
         rfidWriteMessage = "Cloud armed reader for " + name + " (" + id + ")";
-        Serial.printf("[CLOUD-RFID] Reader ARMED by Cloud to program: %s (%s)\n", pendingStaffName, pendingStaffId);
+        Serial.printf("\n==================================================\n");
+        Serial.printf("[CLOUD-RFID] >>> READER ARMED BY ADRENALINE CLOUD! <<<\n");
+        Serial.printf("             Staff: %s | ID: %s\n", pendingStaffName, pendingStaffId);
+        Serial.printf("             Tap physical card on reader now!\n");
+        Serial.printf("==================================================\n\n");
+      } else {
+        // Keep active session alive while cloud command persists
+        rfidWriteArmTime = millis();
       }
     }
   } else {
@@ -1415,180 +1782,9 @@ void updateRfidWriteCmdFromJson(const String& json) {
       rfidWritePending = false;
       rfidWriteStatus = "IDLE";
       rfidWriteMessage = "Disarmed by cloud";
-      Serial.println("[CLOUD-RFID] Reader disarmed by cloud");
+      Serial.println(F("[CLOUD-RFID] Reader disarmed by cloud"));
     }
   }
-}
-
-// ==================== CLOUD COMMAND PARSER (MAINTENANCE LOCK & REMOTE UNLOCK) ====================
-void parseCloudCommands(const String& json) {
-  // 0. Sync system clock from serverEpoch (works even when UDP NTP port 123 is blocked)
-  int epochPos = json.indexOf("\"serverEpoch\"");
-  if (epochPos != -1) {
-    int colon = json.indexOf(":", epochPos);
-    if (colon != -1) {
-      long long srvEpoch = strtoll(json.substring(colon + 1).c_str(), NULL, 10);
-      if (srvEpoch > 1700000000LL) {
-        struct timeval tv;
-        tv.tv_sec = (time_t)srvEpoch;
-        tv.tv_usec = 0;
-        settimeofday(&tv, NULL);
-      }
-    }
-  }
-
-  // 1. Maintenance Lock Parser
-  if (json.indexOf("\"maintenanceLocked\":true") != -1) {
-    if (!isMaintenanceLocked) {
-      isMaintenanceLocked = true;
-      Serial.println("\n**************************************************");
-      Serial.println("[MAINTENANCE] *** LOCK ENGAGED BY CLOUD DASHBOARD ***");
-      Serial.println("[MAINTENANCE] Ball gate and RFID unlocks are SUSPENDED.");
-      Serial.println("**************************************************\n");
-      setRGB(true, false);
-    }
-  } else if (json.indexOf("\"maintenanceLocked\":false") != -1) {
-    if (isMaintenanceLocked) {
-      isMaintenanceLocked = false;
-      Serial.println("\n**************************************************");
-      Serial.println("[MAINTENANCE] *** LOCK RELEASED BY CLOUD DASHBOARD ***");
-      Serial.println("[MAINTENANCE] Table operations are RESTORED.");
-      Serial.println("**************************************************\n");
-      setRGB(false, false);
-    }
-  }
-
-  // 2. Remote Unlock Solenoid Command Parser
-  int unlockIdx = json.indexOf("\"unlockCmd\":");
-  if (unlockIdx != -1) {
-    int pendingIdx = json.indexOf("\"pending\":true", unlockIdx);
-    if (pendingIdx != -1 && pendingIdx < unlockIdx + 80) {
-      if (isMaintenanceLocked) {
-        Serial.println("\n[REMOTE-UNLOCK] REJECTED: Table is locked under Maintenance Lock.");
-      } else {
-        Serial.println("\n========================================");
-        Serial.println("[REMOTE-UNLOCK] *** DISPATCH RECEIVED FROM CLOUD DASHBOARD ***");
-        Serial.println("[REMOTE-UNLOCK] Triggering Ball Gate Solenoid / Servo...");
-        Serial.println("========================================\n");
-        sessionRackCount++;
-        saveRackCounter();
-        recordRackCount();
-        lastTriggerSource = "Cloud Remote Unlock";
-        lastScannedUid = "CLOUD_REMOTE";
-        setRGB(false, true);
-        triggerServoDoorLock();
-        queueOfflineEvent("remote_unlock", "CLOUD_REMOTE");
-      }
-    }
-  }
-}
-
-// ==================== CLOUD REMOTE OTA UPDATER ====================
-bool otaUpdateInProgress = false;
-
-void executeCloudOta(const String& firmwareUrl, const String& targetVersion) {
-  if (otaUpdateInProgress) return;
-  otaUpdateInProgress = true;
-
-  Serial.println("\n========================================");
-  Serial.println("[CLOUD_OTA] Remote update initiated!");
-  Serial.printf ("            Target Version: %s\n", targetVersion.c_str());
-  Serial.printf ("            Download URL:   %s\n", firmwareUrl.c_str());
-  Serial.println("========================================");
-
-  // Indicate OTA in progress with Amber status LED (Red + Green ON)
-  setRGB(true, true);
-
-  httpUpdate.onStart([]() {
-    Serial.println("[CLOUD_OTA] Flash partition opened, streaming binary...");
-  });
-  httpUpdate.onEnd([]() {
-    Serial.println("[CLOUD_OTA] Flash complete! Rebooting into new firmware...");
-  });
-  httpUpdate.onProgress([](int cur, int total) {
-    if (total > 0) {
-      Serial.printf("[CLOUD_OTA] Flashing: %d%% (%d / %d bytes)\n", (cur * 100) / total, cur, total);
-    }
-  });
-  httpUpdate.onError([](int err) {
-    Serial.printf("[CLOUD_OTA] Error code: %d\n", err);
-  });
-
-  httpUpdate.rebootOnUpdate(true); // Automatically boot into new partition on completion
-
-  WiFiClient plainClient;
-  WiFiClientSecure secureClient;
-  t_httpUpdate_return ret;
-
-  if (firmwareUrl.startsWith("https://")) {
-    secureClient.setInsecure(); // Support TLS without certificate pinning
-    ret = httpUpdate.update(secureClient, firmwareUrl);
-  } else {
-    ret = httpUpdate.update(plainClient, firmwareUrl);
-  }
-
-  otaUpdateInProgress = false;
-
-  switch (ret) {
-    case HTTP_UPDATE_FAILED:
-      Serial.printf("[CLOUD_OTA] FAILED! Error (%d): %s\n",
-                    httpUpdate.getLastError(), httpUpdate.getLastErrorString().c_str());
-      setRGB(true, false); // Red indicator
-      sendCloudEvent("ota_failed", httpUpdate.getLastErrorString().c_str());
-      delay(2000);
-      setRGB(false, false);
-      break;
-
-    case HTTP_UPDATE_NO_UPDATES:
-      Serial.println("[CLOUD_OTA] Server reported no updates available.");
-      setRGB(false, false);
-      break;
-
-    case HTTP_UPDATE_OK:
-      Serial.println("[CLOUD_OTA] SUCCESS! Restarting device...");
-      setRGB(false, true); // Green indicator
-      // ESP32 will reboot automatically
-      break;
-  }
-}
-
-void checkForCloudOta(const String& json) {
-  int cmdPos = json.indexOf("\"otaCmd\":");
-  if (cmdPos == -1) return;
-  int objStart = json.indexOf("{", cmdPos);
-  if (objStart == -1) return;
-  int objEnd = json.indexOf("}", objStart);
-  if (objEnd == -1) return;
-
-  String cmdObj = json.substring(objStart, objEnd + 1);
-
-  bool pending = (cmdObj.indexOf("\"pending\":true") != -1);
-  if (!pending) return;
-
-  auto extractVal = [&](const char* key) -> String {
-    int k = cmdObj.indexOf(String("\"") + key + "\":\"");
-    if (k == -1) return "";
-    int vStart = k + strlen(key) + 4;
-    int vEnd = cmdObj.indexOf("\"", vStart);
-    if (vEnd == -1) return "";
-    return cmdObj.substring(vStart, vEnd);
-  };
-
-  String url = extractVal("firmwareUrl");
-  String version = extractVal("targetVersion");
-
-  if (url.length() < 8) return;
-
-  // Safety check: Never flash if servo is actively sweeping open or closed
-  if (servoState != SERVO_IDLE_DETACHED) {
-    Serial.println("[CLOUD_OTA] Deferring OTA update: servo ball release is currently active");
-    return;
-  }
-
-  Serial.printf("[CLOUD_OTA] Update request detected: Target=%s, Current=%s\n",
-                version.c_str(), CURRENT_FIRMWARE_VERSION);
-
-  executeCloudOta(url, version);
 }
 
 bool blockCard(const String& uid) {
@@ -1654,7 +1850,7 @@ void loadBlockedCards() {
     EEPROM.write(ADDR_BLOCKED_FLAG, BLOCKED_FLAG_VAL);
     EEPROM.write(ADDR_BLOCKED_COUNT, 0);
     EEPROM.commit();
-    Serial.println("[SECURITY] Initialized fresh blocked cards registry in EEPROM");
+    Serial.println(F("[SECURITY] Initialized fresh blocked cards registry in EEPROM"));
   }
 }
 
@@ -1717,20 +1913,30 @@ void handleCardUnblock() {
 
 void handleConfig() {
   String json = "{";
-  json.reserve(384);
+  json.reserve(320);
   json += "\"ssid\":\"" + escapeJson(String(routerSSID)) + "\",";
   json += "\"pass\":\"" + escapeJson(String(routerPassword)) + "\",";
   json += "\"user\":\"" + escapeJson(String(guiUsername)) + "\",";
   json += "\"auth\":\"" + escapeJson(String(guiPassword)) + "\",";
-  json += "\"cloud_url\":\"" + escapeJson(String(cloudApiUrl)) + "\",";
-  json += "\"cloud_token\":\"" + escapeJson(String(cloudDeviceToken)) + "\"";
+  json += "\"device_id\":\"" + escapeJson(String(deviceId)) + "\"";
   json += "}";
 
   server.send(200, "application/json", json);
 }
 
 void handleScan() {
-  int n = WiFi.scanNetworks(false, true);
+  // Cancel any in-progress background scan or STA association that blocks esp_wifi_scan_start() on ESP32
+  if (wifiScanActive) {
+    WiFi.scanDelete();
+    wifiScanActive = false;
+  }
+  if (WiFi.status() != WL_CONNECTED) {
+    WiFi.disconnect(false);
+    delay(120);
+  }
+  WiFi.mode(WIFI_AP_STA);
+  int n = WiFi.scanNetworks(false, false, false, 300);
+  Serial.printf("[WIFI-SCAN] Scan complete: %d networks found\n", n);
   String json = "[";
   json.reserve(512);
 
@@ -1753,18 +1959,14 @@ void handleScan() {
 }
 
 void handleSave() {
-  if (!requireAuth()) return;
-
   String newSSID  = server.arg("ssid");
   String newPass  = server.arg("pass");
   String newUser  = server.arg("user");
   String newAuth  = server.arg("auth");
-  String newCloud = server.arg("cloud_url");
-  String newToken = server.arg("cloud_token");
+  String newDevId = server.arg("device_id");
 
   // Input length guards
-  if (newSSID.length() > 32 || newPass.length() > 64 || newUser.length() > 16 || newAuth.length() > 16 ||
-      newCloud.length() > 159 || newToken.length() > 63) {
+  if (newSSID.length() > 32 || newPass.length() > 64 || newUser.length() > 16 || newAuth.length() > 16 || newDevId.length() > 31) {
     server.send(400, "text/plain", "Error: Input exceeds maximum allowed length.");
     return;
   }
@@ -1776,16 +1978,13 @@ void handleSave() {
   strncpy(guiUsername,    newUser.c_str(), 16); guiUsername[16]    = '\0';
   strncpy(guiPassword,    newAuth.c_str(), 16); guiPassword[16]    = '\0';
 
-  newCloud.trim();
-  if (newCloud.length() >= 8) {
-    strncpy(cloudApiUrl, newCloud.c_str(), 159);
-    cloudApiUrl[159] = '\0';
-  }
-
-  newToken.trim();
-  if (newToken.length() > 0) {
-    strncpy(cloudDeviceToken, newToken.c_str(), 63);
-    cloudDeviceToken[63] = '\0';
+  newDevId.trim();
+  if (newDevId.length() > 0) {
+    strncpy(deviceId, newDevId.c_str(), sizeof(deviceId) - 1);
+    deviceId[sizeof(deviceId) - 1] = '\0';
+    for (int i = 0; i < 32; i++) {
+      EEPROM.write(ADDR_DEVICE_ID + i, i < (int)newDevId.length() ? newDevId[i] : 0);
+    }
   }
 
   saveCredentials();
@@ -1812,7 +2011,7 @@ void handleSave() {
     server.send_P(200, "text/html", PAGE_SAVED);
   }
 
-  Serial.println("[HTTP] Configuration updated and live WiFi switch initiated without reboot.");
+  Serial.println(F("[HTTP] Configuration updated and live WiFi switch initiated without reboot."));
 }
 
 void handleWifiConnect() {
@@ -1879,7 +2078,7 @@ void handleSavedWifiList() {
 
 void handleRestart() {
   server.send(200, "application/json", "{\"status\":\"restarting\"}");
-  Serial.println("[SYSTEM] Soft restart initiated via API...");
+  Serial.println(F("[SYSTEM] Soft restart initiated via API..."));
   delay(800);
   ESP.restart();
 }
@@ -1890,7 +2089,7 @@ void handleFactoryReset() {
   }
   EEPROM.commit();
   server.send(200, "application/json", "{\"status\":\"resetting\"}");
-  Serial.println("[SYSTEM] Factory reset executed. EEPROM cleared. Restarting...");
+  Serial.println(F("[SYSTEM] Factory reset executed. EEPROM cleared. Restarting..."));
   delay(1000);
   ESP.restart();
 }
@@ -1912,28 +2111,27 @@ void updateNFC() {
 
     if (isConnected && !wasConnected) {
       rc522FirmwareVersion = currentVer;
-      mfrc522.PCD_Init(); // Re-initialize registers & RF antenna
+      mfrc522.PCD_Init(activeCsPin, RC522_RST_PIN); // Re-initialize registers & RF antenna
       mfrc522.PCD_SetAntennaGain(mfrc522.RxGain_max);
-      mfrc522.PCD_AntennaOn();
-      delay(50);
-      Serial.print("[RC522] RFID reader CONNECTED / DETECTED! Version: 0x");
+      delay(30);
+      Serial.print(F("[RC522] RFID reader CONNECTED / DETECTED! Version: 0x"));
       Serial.println(rc522FirmwareVersion, HEX);
     } else if (!isConnected) {
       if (wasConnected) {
-        Serial.println("[RC522] RFID reader LOST! Attempting active hardware RST recovery...");
+        Serial.println(F("[RC522] RFID reader DISCONNECTED / LOST! Attempting hardware reset recovery..."));
       }
+      // Active hardware reset pulse on RST pin to recover from SPI/brownout lockups
       pinMode(RC522_RST_PIN, OUTPUT);
       digitalWrite(RC522_RST_PIN, LOW);
-      delay(5);
-      digitalWrite(RC522_RST_PIN, HIGH);
       delay(15);
-      mfrc522.PCD_Init();
+      digitalWrite(RC522_RST_PIN, HIGH);
+      delay(25);
+      mfrc522.PCD_Init(activeCsPin, RC522_RST_PIN);
       mfrc522.PCD_SetAntennaGain(mfrc522.RxGain_max);
-      mfrc522.PCD_AntennaOn();
       byte recoveredVer = mfrc522.PCD_ReadRegister(mfrc522.VersionReg);
       rc522FirmwareVersion = recoveredVer;
       if (recoveredVer != 0x00 && recoveredVer != 0xFF) {
-        Serial.printf("[RC522] Hardware RST recovery SUCCEEDED (Version: 0x%02X)\n", recoveredVer);
+        Serial.printf("[RC522] Hardware recovery SUCCESS! Version: 0x%02X\n", recoveredVer);
       }
     } else {
       rc522FirmwareVersion = currentVer;
@@ -1976,7 +2174,7 @@ void updateNFC() {
   }
   cardUid.toUpperCase();
 
-  Serial.println("\n[RC522] >>> RFID / NFC Card Tap Detected! <<<");
+  Serial.println(F("\n[RC522] >>> RFID / NFC Card Tap Detected! <<<"));
   Serial.printf("        Card UID: %s\n", cardUid.c_str());
 
   // SECURITY CHECK: Is this card stolen or blacklisted?
@@ -1989,7 +2187,7 @@ void updateNFC() {
     lastStaffId = "REVOKED";
     lastTriggerSource = "BLOCKED CARD REJECTED (" + cardUid + ")";
 
-    Serial.println("\n[SECURITY ALERT] >>> BLOCKED / STOLEN CARD DETECTED! <<<");
+    Serial.println(F("\n[SECURITY ALERT] >>> BLOCKED / STOLEN CARD DETECTED! <<<"));
     Serial.printf("                  Card UID: %s (Access: DENIED)\n", cardUid.c_str());
 
     for (int b = 0; b < 6; b++) {
@@ -1999,6 +2197,7 @@ void updateNFC() {
       delay(40);
     }
 
+    beepFeedback(2, 120, 90);
     queueOfflineEvent("blocked_card_attempt", cardUid.c_str());
     return; // Completely stop: door lock remains CLOSED, count does NOT increment!
   }
@@ -2050,20 +2249,9 @@ void updateNFC() {
   mfrc522.PICC_HaltA();
   mfrc522.PCD_StopCrypto1();
 
-  // Check Maintenance Lock:
-  if (isMaintenanceLocked) {
-    Serial.println("\n[MAINTENANCE] >>> ACCESS DENIED: TABLE IS CURRENTLY IN MAINTENANCE LOCK! <<<");
-    Serial.printf("               Card UID: %s (Ignored - Table out of service)\n", cardUid.c_str());
-    for (int b = 0; b < 3; b++) {
-      setRGB(true, false); delay(70);
-      setRGB(false, false); delay(70);
-    }
-    return;
-  }
-
   // SECURITY CHECK: AUTHORIZED CARDS ONLY!
   if (!isCardAuthorized(cardUid, cardStaffName, cardStaffId)) {
-    Serial.println("\n[SECURITY ALERT] >>> UNAUTHORIZED / RANDOM CARD REJECTED! <<<");
+    Serial.println(F("\n[SECURITY ALERT] >>> UNAUTHORIZED / RANDOM CARD REJECTED! <<<"));
     Serial.printf("                  Card UID: %s (Access: REJECTED - Table stays LOCKED)\n", cardUid.c_str());
 
     lastScannedUid = cardUid;
@@ -2079,11 +2267,35 @@ void updateNFC() {
       delay(70);
     }
 
+    beepFeedback(2, 120, 90);
+    appendDeviceLog("WARN", "RFID", "DENIED " + cardUid);
     queueOfflineEvent("unauthorized_card_attempt", cardUid.c_str());
     return; // Completely stop: door lock remains CLOSED, count does NOT increment!
   }
 
+  if (cloudMaintenanceLocked) {
+    Serial.println(F("[MAINTENANCE] Table is locked for maintenance by cloud dashboard."));
+    lastTriggerSource = "MAINTENANCE LOCKED";
+    beepFeedback(1, 300, 0);
+    for (int b = 0; b < 3; b++) {
+      setRGB(true, false);
+      delay(60);
+      setRGB(false, false);
+      delay(60);
+    }
+    return;
+  }
+
   if (lastRackTriggerTime != 0 && (millis() - lastRackTriggerTime < RACK_LOCKOUT_MS)) {
+    buzzerPulseActive = false;
+    for (int b = 0; b < 2; b++) {
+      setRGB(true, true);
+      digitalWrite(BUZZER_PIN, HIGH);
+      delay(120);
+      setRGB(false, false);
+      digitalWrite(BUZZER_PIN, LOW);
+      if (b < 1) delay(90);
+    }
     Serial.printf("[RC522] Anti-jiggle lockout active (%lums remaining). Ignored card tap.\n",
                   RACK_LOCKOUT_MS - (millis() - lastRackTriggerTime));
     return;
@@ -2104,43 +2316,238 @@ void updateNFC() {
   sessionRackCount++;
   saveRackCounter();
   recordRackCount();
+  appendDeviceLog("INFO", "RFID", "GRANTED " + cardUid + " (" + cardStaffName + ") RSSI=" + String(WiFi.RSSI()) + "dBm");
+  queueOfflineEvent("button_press", cardUid.c_str());
 
-  Serial.printf("[SNOOKER] Authorized Card Unlocked! Session total: %lu\n", sessionRackCount);
+  Serial.printf("[SNOOKER] Authorized Card Unlocked! Session total: %lu (Queued for sync: %d)\n",
+                sessionRackCount, offlineQueueCount);
 
   // Turn RGB LED Solid Green for Authorized Game Unlock
   setRGB(false, true);
 
-  // Queue event and trigger Servo Door Lock (non-blocking; loop() flushes once servo detaches)
-  queueOfflineEvent("button_press", cardUid.c_str());
+  // Trigger Servo Door Lock to Open (Cloud sync will fire automatically after servo detaches)
   triggerServoDoorLock();
 
   // Confirm reader is still healthy and ready for next tap
   byte v = mfrc522.PCD_ReadRegister(mfrc522.VersionReg);
   if (v == 0x00 || v == 0xFF) {
-    Serial.println("[RC522] WARNING: Reader communication lost after servo/cloud! (Likely brownout/power drop)");
+    Serial.println(F("[RC522] WARNING: Reader communication lost after servo/cloud! (Likely brownout/power drop)"));
   } else {
     Serial.printf("[RC522] Ready for next card tap (Reader status: OK, Version: 0x%02X)\n", v);
-    Serial.println("        Tip: Lift card off reader and tap again.");
+    Serial.println(F("        Tip: Lift card off reader and tap again."));
   }
 }
 
 // ==================== MG996R SERVO CONTROLLER (SMOOTH SOFT-START) ====================
 // Micro-stepped non-blocking sweep eliminates the 2.5A locked-rotor inrush spike,
 // preventing power rail dips, voltage drops, and ESP brownout reboots.
-#define SERVO_STEP_DEG         4   // Degrees per step
-#define SERVO_STEP_INTERVAL_MS 12  // Milliseconds between steps (~350ms total travel)
+// Smooth Servo Soft-Start & Anti-Brownout Parameters
+#define SERVO_STEP_DEG          2   // Smaller 2-deg steps reduce MG996R acceleration inrush current
+#define SERVO_STEP_INTERVAL_MS  18  // 18ms between steps (~110 deg/s smooth, low-current sweep)
+#define SERVO_PRE_ATTACH_MS     120 // Let Wi-Fi/HTTP TX finish before energizing servo motor
+#define SERVO_POST_DETACH_MS    800 // Let 5V capacitors recharge before TLS cloud sync fires
+
+unsigned long servoSweepStartMs = 0;
+bool servoBrownoutDetectedAtBoot = false;
+#define MAX_CLOUD_LOG_BUF 6
+char cloudLogBuf[MAX_CLOUD_LOG_BUF][112];
+int cloudLogCount = 0;
+
+void setServoInFlight(bool active) {
+  EEPROM.write(ADDR_SERVO_IN_FLIGHT, active ? SERVO_IN_FLIGHT_VAL : 0x00);
+  EEPROM.commit();
+}
+
+void appendDeviceLog(const char* level, const char* tag, const String& msg) {
+  char curDate[11], curTime[9];
+  getCurrentDateTime(curDate, sizeof(curDate), curTime, sizeof(curTime));
+  String lineNoNl = "[" + String(curDate) + " " + String(curTime) + "] [B#" + String(bootCount) + "] [" + String(level) + "] [" + String(tag) + "] " + msg;
+  // Queue compact copy for remote Adrenaline Cloud Diagnostics stream
+  if (cloudLogCount >= MAX_CLOUD_LOG_BUF) {
+    for (int i = 0; i < MAX_CLOUD_LOG_BUF - 1; i++) {
+      memcpy(cloudLogBuf[i], cloudLogBuf[i + 1], sizeof(cloudLogBuf[i]));
+    }
+    cloudLogCount = MAX_CLOUD_LOG_BUF - 1;
+  }
+  strncpy(cloudLogBuf[cloudLogCount], lineNoNl.c_str(), sizeof(cloudLogBuf[cloudLogCount]) - 1);
+  cloudLogBuf[cloudLogCount][sizeof(cloudLogBuf[cloudLogCount]) - 1] = '\0';
+  cloudLogCount++;
+
+  if (!littleFsReady) return;
+  String line = lineNoNl + "\n";
+
+  // Auto-rotate log file if it exceeds 8 KB (keep latest ~5 KB)
+  if (LittleFS.exists("/device_log.txt")) {
+    File rf = LittleFS.open("/device_log.txt", "r");
+    if (rf && rf.size() > 8192) {
+      size_t skip = rf.size() - 5120;
+      rf.seek(skip);
+      rf.readStringUntil('\n'); // Align to next full line
+      String tail = rf.readString();
+      rf.close();
+      File wf = LittleFS.open("/device_log.txt", "w");
+      if (wf) {
+        wf.print(tail);
+        wf.close();
+      }
+    } else if (rf) {
+      rf.close();
+    }
+  }
+
+  File f = LittleFS.open("/device_log.txt", "a");
+  if (f) {
+    f.print(line);
+    f.close();
+  }
+}
+
+void checkServoBrownoutOnBoot() {
+  String reason = getResetReasonStr();
+  bool rcOk = (rc522FirmwareVersion != 0x00 && rc522FirmwareVersion != 0xFF);
+  appendDeviceLog("BOOT", "SYS", "Reason=" + reason + " Heap=" + String(ESP.getFreeHeap()) + "B RC522=" + (rcOk ? "OK" : "FAIL") + " Angles=" + String(servoStartAngle) + "->" + String(servoEndAngle));
+
+  if (EEPROM.read(ADDR_SERVO_IN_FLIGHT) == SERVO_IN_FLIGHT_VAL) {
+    servoBrownoutDetectedAtBoot = true;
+    setServoInFlight(false);
+    appendDeviceLog("CRIT", "SERVO_ABORT", "Previous unlock interrupted mid-sweep by reboot/brownout! ResetReason=" + reason);
+    Serial.println("[CRIT] Previous servo unlock was interrupted by a reboot/brownout!");
+    queueOfflineEvent("servo_brownout_alert", "");
+  }
+}
+
+void handleDeviceLogs() {
+  if (!littleFsReady || !LittleFS.exists("/device_log.txt")) {
+    server.send(200, "text/plain", "(No diagnostic logs recorded yet)\n");
+    return;
+  }
+  File f = LittleFS.open("/device_log.txt", "r");
+  if (!f) {
+    server.send(500, "text/plain", "Failed to open log file\n");
+    return;
+  }
+  server.streamFile(f, "text/plain");
+  f.close();
+}
+
+void handleDeviceLogsClear() {
+  if (littleFsReady && LittleFS.exists("/device_log.txt")) {
+    LittleFS.remove("/device_log.txt");
+  }
+  appendDeviceLog("INFO", "SYS", "Logs cleared by admin");
+  server.send(200, "application/json", "{\"status\":\"ok\"}");
+}
+
+void loadServoAngles() {
+  byte flag = EEPROM.read(ADDR_SERVO_FLAG);
+  if (flag == SERVO_FLAG_VAL) {
+    uint8_t s = EEPROM.read(ADDR_SERVO_START);
+    uint8_t e = EEPROM.read(ADDR_SERVO_END);
+    servoStartAngle = constrain((int)s, 0, 180);
+    servoEndAngle   = constrain((int)e, 0, 180);
+    Serial.printf("[SERVO] Loaded saved angles from EEPROM: Start(Locked)=%d deg, End(Unlocked)=%d deg\n",
+                    servoStartAngle, servoEndAngle);
+  } else {
+    servoStartAngle = SERVO_LOCKED_ANGLE;
+    servoEndAngle   = SERVO_UNLOCKED_ANGLE;
+    Serial.printf("[SERVO] Using default angles: Start(Locked)=%d deg, End(Unlocked)=%d deg\n",
+                    servoStartAngle, servoEndAngle);
+  }
+}
+
+void loadServoHoldTime() {
+  if (EEPROM.read(ADDR_SERVO_HOLD_FLAG) == SERVO_HOLD_FLAG_VAL) {
+    servoHoldSec = constrain((int)EEPROM.read(ADDR_SERVO_HOLD_SEC), 2, 10);
+  } else {
+    servoHoldSec = 4;
+  }
+}
+
+void saveServoAngles() {
+  servoStartAngle = constrain(servoStartAngle, 0, 180);
+  servoEndAngle   = constrain(servoEndAngle, 0, 180);
+  EEPROM.write(ADDR_SERVO_FLAG, SERVO_FLAG_VAL);
+  EEPROM.write(ADDR_SERVO_START, (uint8_t)servoStartAngle);
+  EEPROM.write(ADDR_SERVO_END, (uint8_t)servoEndAngle);
+  servoHoldSec = constrain(servoHoldSec, 2, 10);
+  EEPROM.write(ADDR_SERVO_HOLD_FLAG, SERVO_HOLD_FLAG_VAL);
+  EEPROM.write(ADDR_SERVO_HOLD_SEC, (uint8_t)servoHoldSec);
+  EEPROM.commit();
+  Serial.printf("[SERVO] Saved angles to EEPROM: Start(Locked)=%d deg, End(Unlocked)=%d deg\n",
+                  servoStartAngle, servoEndAngle);
+}
+
+// Glitch-free MG996R attach/detach helpers (prevents 90° attach kick & floating-pin detach jump-back)
+void attachServoClean(int targetAngle) {
+  lockServo.setPeriodHertz(50);
+  lockServo.write(targetAngle);           // Pre-load pulse width BEFORE attach so LEDC never flashes 90°
+  lockServo.attach(SERVO_PIN, 550, 2350); // Safe MG996R pulse range (avoids internal mechanical end-stop bounce)
+  lockServo.write(targetAngle);
+  servoDetached = false;
+}
+
+void detachServoClean() {
+  lockServo.detach();
+  pinMode(SERVO_PIN, OUTPUT);
+  digitalWrite(SERVO_PIN, LOW);           // Pull signal wire cleanly to 0V so MG996R never jumps on floating pin
+  servoDetached = true;
+}
+
+void handleServoConfig() {
+  if (!server.hasArg("start") || !server.hasArg("end")) {
+    server.send(400, "application/json", "{\"status\":\"error\",\"message\":\"Missing start or end angle\"}");
+    return;
+  }
+  int newStart = server.arg("start").toInt();
+  int newEnd   = server.arg("end").toInt();
+  if (newStart < 0 || newStart > 180 || newEnd < 0 || newEnd > 180) {
+    server.send(400, "application/json", "{\"status\":\"error\",\"message\":\"Angles must be between 0 and 180\"}");
+    return;
+  }
+
+  if (server.hasArg("hold")) {
+    int newHold = server.arg("hold").toInt();
+    if (newHold < 2 || newHold > 10) {
+      server.send(400, "application/json", "{\"status\":\"error\",\"message\":\"Hold time must be between 2 and 10 seconds\"}");
+      return;
+    }
+    servoHoldSec = newHold;
+  }
+  servoStartAngle = newStart;
+  servoEndAngle   = newEnd;
+  saveServoAngles();
+
+  // Gently reposition to the new starting (locked) angle if currently idle
+  if (servoState == SERVO_IDLE_DETACHED) {
+    currentServoAngle = servoStartAngle;
+    attachServoClean(currentServoAngle);
+    servoState = SERVO_SETTLING_CLOSE;
+    servoCloseSettleStartTime = millis();
+  }
+
+  String resp = "{\"status\":\"ok\",\"servo_start_angle\":" + String(servoStartAngle) +
+                ",\"servo_end_angle\":" + String(servoEndAngle) + ",\"servo_hold_sec\":" + String(servoHoldSec) + "}";
+  server.send(200, "application/json", resp);
+}
 
 void triggerServoDoorLock() {
-  if (servoState == SERVO_IDLE_DETACHED) {
-    lockServo.attach(SERVO_PIN);
-    currentServoAngle = SERVO_LOCKED_ANGLE;
-    lockServo.write(currentServoAngle);
-    servoDetached = false;
+  if (!stressTestActive) {
+    startBuzzerPulse(2000); // 2-second non-blocking single tone buzz on access granted / gate open
   }
-  servoState = SERVO_SWEEPING_OPEN;
+  unsigned long now = millis();
   servoUnlocked = true;
-  lastServoStepTime = millis();
-  Serial.printf("[SERVO] Smooth soft-start: sweeping from %d deg to %d deg (Door Unlocking)\n", currentServoAngle, SERVO_UNLOCKED_ANGLE);
+  servoSweepStartMs = now;
+  setServoInFlight(true);
+  if (servoState == SERVO_IDLE_DETACHED) {
+    currentServoAngle = servoStartAngle;
+    servoPreAttachStartTime = now;
+    servoState = SERVO_PRE_ATTACH_DELAY; // Defer attach 120ms so HTTP/Wi-Fi TX finishes first
+  } else {
+    servoState = SERVO_SWEEPING_OPEN;
+    lastServoStepTime = now;
+  }
+  appendDeviceLog("INFO", "SERVO", "Start sweep " + String(currentServoAngle) + "->" + String(servoEndAngle) + " deg Heap=" + String(ESP.getFreeHeap()) + "B");
+  Serial.printf("[SERVO] Smooth soft-start: sweeping from %d deg to %d deg (Door Unlocking)\n", currentServoAngle, servoEndAngle);
 }
 
 void updateServo() {
@@ -2151,37 +2558,57 @@ void updateServo() {
       // Motor detached - 0mA idle current draw
       break;
 
+    case SERVO_PRE_ATTACH_DELAY:
+      // Wait for HTTP response / Wi-Fi TX burst to complete before drawing servo inrush current
+      if (now - servoPreAttachStartTime >= SERVO_PRE_ATTACH_MS) {
+        attachServoClean(currentServoAngle);
+        lastServoStepTime = now;
+        servoState = SERVO_SWEEPING_OPEN;
+      }
+      break;
+
     case SERVO_SWEEPING_OPEN:
       if (now - lastServoStepTime >= SERVO_STEP_INTERVAL_MS) {
         lastServoStepTime = now;
-        if (currentServoAngle > SERVO_UNLOCKED_ANGLE) {
-          currentServoAngle -= SERVO_STEP_DEG;
-          if (currentServoAngle < SERVO_UNLOCKED_ANGLE) currentServoAngle = SERVO_UNLOCKED_ANGLE;
+        if (currentServoAngle != servoEndAngle) {
+          if (currentServoAngle > servoEndAngle) {
+            currentServoAngle -= SERVO_STEP_DEG;
+            if (currentServoAngle < servoEndAngle) currentServoAngle = servoEndAngle;
+          } else {
+            currentServoAngle += SERVO_STEP_DEG;
+            if (currentServoAngle > servoEndAngle) currentServoAngle = servoEndAngle;
+          }
           lockServo.write(currentServoAngle);
         } else {
           // Reached full open
           servoState = SERVO_HOLDING_OPEN;
           servoHoldStartTime = now;
-          Serial.printf("[SERVO] Full open reached (%d deg). Holding for %ds\n", currentServoAngle, UNLOCK_HOLD_MS / 1000);
+          appendDeviceLog("INFO", "SERVO", "Reached open (" + String(currentServoAngle) + " deg) in " + String(now - servoSweepStartMs) + "ms");
+          Serial.printf("[SERVO] Full open reached (%d deg). Holding for %ds\n", currentServoAngle, servoHoldSec);
         }
       }
       break;
 
     case SERVO_HOLDING_OPEN:
-      if (now - servoHoldStartTime >= UNLOCK_HOLD_MS) {
+      if (now - servoHoldStartTime >= ((unsigned long)servoHoldSec * 1000UL)) {
         servoState = SERVO_SWEEPING_CLOSE;
         servoUnlocked = false;
         lastServoStepTime = now;
-        Serial.printf("[SERVO] Unlock hold expired. Smooth sweeping back to locked (%d deg)\n", SERVO_LOCKED_ANGLE);
+        Serial.printf("[SERVO] Unlock hold expired. Smooth sweeping back to locked (%d deg)\n", servoStartAngle);
       }
       break;
 
     case SERVO_SWEEPING_CLOSE:
       if (now - lastServoStepTime >= SERVO_STEP_INTERVAL_MS) {
         lastServoStepTime = now;
-        if (currentServoAngle < SERVO_LOCKED_ANGLE) {
-          currentServoAngle += SERVO_STEP_DEG;
-          if (currentServoAngle > SERVO_LOCKED_ANGLE) currentServoAngle = SERVO_LOCKED_ANGLE;
+        if (currentServoAngle != servoStartAngle) {
+          if (currentServoAngle < servoStartAngle) {
+            currentServoAngle += SERVO_STEP_DEG;
+            if (currentServoAngle > servoStartAngle) currentServoAngle = servoStartAngle;
+          } else {
+            currentServoAngle -= SERVO_STEP_DEG;
+            if (currentServoAngle < servoStartAngle) currentServoAngle = servoStartAngle;
+          }
           lockServo.write(currentServoAngle);
         } else {
           // Reached full lock
@@ -2192,76 +2619,78 @@ void updateServo() {
       break;
 
     case SERVO_SETTLING_CLOSE:
-      // Allow 400ms for final mechanical gear train settling under load before cutting PWM
+      // Allow 400ms for final mechanical gear train settling under load before cutting PWM cleanly
       if (now - servoCloseSettleStartTime >= 400) {
-        lockServo.detach();
-        servoDetached = true;
+        detachServoClean();
+        lastServoDetachMs = now;
         servoState = SERVO_IDLE_DETACHED;
-        Serial.println("[SERVO] Motor detached at locked position (0mA idle current, brownout safe)");
+        setServoInFlight(false);
+        if (stressTestActive) {
+          if (stressTestDone >= stressTestTotal) {
+            stressTestActive = false;
+            appendDeviceLog("INFO", "STRESS", "Stress test PASS: " + String(stressTestDone) + "/" + String(stressTestTotal) + " racks completed (0 reboots) Heap=" + String(ESP.getFreeHeap()) + "B");
+            Serial.printf("[STRESS] Completed %d/%d racks cleanly!\n", stressTestDone, stressTestTotal);
+          } else {
+            stressTestNextMs = now + (unsigned long)stressTestGapSec * 1000UL;
+          }
+        }
+        appendDeviceLog("INFO", "SERVO", "Cycle done & detached (" + String(now - servoSweepStartMs) + "ms) Heap=" + String(ESP.getFreeHeap()) + "B");
+        Serial.println(F("[SERVO] Motor detached & signal pulled LOW at locked position (0mA idle, no kickback)"));
       }
       break;
   }
-}
 
-// ==================== MANUAL BENCH TEST / RELEASE BUTTON ====================
-void updateTestButton() {
-  static int lastBtnReading = HIGH;
-  static int debouncedBtnState = HIGH;
-  static unsigned long lastBtnDebounce = 0;
-
-  int reading = digitalRead(TEST_BUTTON_PIN);
-  if (reading != lastBtnReading) {
-    lastBtnDebounce = millis();
-  }
-
-  if ((millis() - lastBtnDebounce) > 50) {
-    if (reading != debouncedBtnState) {
-      debouncedBtnState = reading;
-      if (debouncedBtnState == LOW) { // Pressed (pulled to GND)
-        if (isMaintenanceLocked) {
-          Serial.println("[MAINTENANCE] Manual bench button ignored: Table is in Maintenance Lock.");
-          return;
-        }
-        Serial.println("[BUTTON] Manual Bench Test Button pressed (GPIO 32)");
-        lastTriggerSource = "Manual Test Button";
-        lastScannedUid = "MANUAL_BTN";
-        sessionRackCount++;
-        recordRackCount();
-        setRGB(false, true); // Solid Green during release
-        triggerServoDoorLock();
-        sendCloudEvent("button_press", "MANUAL_BTN");
-      }
+  // Autonomous Multi-Rack Stress Test Scheduler
+  if (stressTestActive && servoState == SERVO_IDLE_DETACHED && now >= stressTestNextMs) {
+    if (stressTestDone < stressTestTotal) {
+      stressTestDone++;
+      Serial.printf("[STRESS] Triggering rack %d/%d...\n", stressTestDone, stressTestTotal);
+      triggerServoDoorLock();
+    } else {
+      stressTestActive = false;
     }
   }
-  lastBtnReading = reading;
+}
+
+void handleServoStress() {
+  String action = server.arg("action");
+  if (action == "stop") {
+    stressTestActive = false;
+    appendDeviceLog("INFO", "STRESS", "Stress test stopped by user at " + String(stressTestDone) + "/" + String(stressTestTotal));
+    server.send(200, "application/json", "{\"status\":\"ok\",\"stress_active\":false,\"stress_done\":" + String(stressTestDone) + ",\"stress_total\":" + String(stressTestTotal) + "}");
+    return;
+  }
+  int cycles = server.hasArg("cycles") ? server.arg("cycles").toInt() : 10;
+  int gap = server.hasArg("gap") ? server.arg("gap").toInt() : 3;
+  stressTestTotal = constrain(cycles, 2, 30);
+  stressTestGapSec = constrain(gap, 2, 15);
+  stressTestDone = 0;
+  stressTestActive = true;
+  stressTestNextMs = millis() + 250; // Brief 250ms delay so HTTP response transmits first
+  appendDeviceLog("INFO", "STRESS", "Started " + String(stressTestTotal) + "-rack stress test (gap=" + String(stressTestGapSec) + "s)");
+  server.send(200, "application/json", "{\"status\":\"ok\",\"stress_active\":true,\"stress_done\":0,\"stress_total\":" + String(stressTestTotal) + ",\"gap\":" + String(stressTestGapSec) + "}");
 }
 
 void loadRackCounter() {
-  if (EEPROM.read(ADDR_RACK_COUNTER_FLAG) == RACK_COUNTER_FLAG_VAL) {
-    EEPROM.get(ADDR_RACK_COUNTER_VAL, sessionRackCount);
-    Serial.printf("[COUNTER] Restored persisted session rack count from EEPROM: %lu\n", sessionRackCount);
+  byte flag = EEPROM.read(ADDR_RACK_COUNTER_FLAG);
+  if (flag == RACK_COUNTER_FLAG_VAL) {
+    uint32_t savedVal = 0;
+    EEPROM.get(ADDR_RACK_COUNTER_VAL, savedVal);
+    if (savedVal != 0xFFFFFFFF) {
+      sessionRackCount = savedVal;
+    }
+    Serial.printf("[COUNTER] Restored persisted rack count from EEPROM: %lu\n", sessionRackCount);
   } else {
     sessionRackCount = 0;
+    saveRackCounter();
   }
 }
 
 void saveRackCounter() {
+  uint32_t val = (uint32_t)sessionRackCount;
   EEPROM.write(ADDR_RACK_COUNTER_FLAG, RACK_COUNTER_FLAG_VAL);
-  EEPROM.put(ADDR_RACK_COUNTER_VAL, sessionRackCount);
+  EEPROM.put(ADDR_RACK_COUNTER_VAL, val);
   EEPROM.commit();
-}
-
-void loadBootCount() {
-  if (EEPROM.read(ADDR_BOOT_COUNT_FLAG) == BOOT_COUNT_FLAG_VAL) {
-    EEPROM.get(ADDR_BOOT_COUNT_VAL, bootCount);
-    bootCount++;
-  } else {
-    bootCount = 1;
-    EEPROM.write(ADDR_BOOT_COUNT_FLAG, BOOT_COUNT_FLAG_VAL);
-  }
-  EEPROM.put(ADDR_BOOT_COUNT_VAL, bootCount);
-  EEPROM.commit();
-  Serial.printf("[BOOT] Boot count: %lu (Reason: %d)\n", (unsigned long)bootCount, (int)esp_reset_reason());
 }
 
 void handleCounterReset() {
@@ -2269,7 +2698,7 @@ void handleCounterReset() {
   saveRackCounter();
   lastTriggerSource = "Reset via Web";
   lastScannedUid = "None";
-  Serial.println("[COUNTER] Session count reset to 0 via Web UI");
+  Serial.println(F("[COUNTER] Session count reset to 0 via Web UI"));
   server.send(200, "application/json", "{\"status\":\"ok\",\"game_count\":0,\"button_count\":0}");
 }
 
@@ -2294,7 +2723,7 @@ void updateKeepAlive() {
   lastKeepAlivePulse = millis();
 
   // Draw a momentary ~150mA current pulse to reset power bank auto-shutoff timer
-  digitalWrite(LED_BUILTIN, HIGH); // LED pulse on
+  digitalWrite(LED_BUILTIN, LOW); // LED pulse on (active-low)
 
   // Fast WiFi broadcast packet triggers RF power amplifier burst
   WiFiUDP udp;
@@ -2303,10 +2732,23 @@ void updateKeepAlive() {
   udp.endPacket();
 
   delay(40);
-  digitalWrite(LED_BUILTIN, LOW); // LED pulse off
+  digitalWrite(LED_BUILTIN, HIGH); // LED pulse off
 }
 
 // ==================== OFFLINE EVENT SPOOLING QUEUE ====================
+void loadBootCount() {
+  if (EEPROM.read(ADDR_BOOT_COUNT_FLAG) == BOOT_COUNT_FLAG_VAL) {
+    EEPROM.get(ADDR_BOOT_COUNT_VAL, bootCount);
+    bootCount++;
+  } else {
+    bootCount = 1;
+    EEPROM.write(ADDR_BOOT_COUNT_FLAG, BOOT_COUNT_FLAG_VAL);
+  }
+  EEPROM.put(ADDR_BOOT_COUNT_VAL, bootCount);
+  EEPROM.commit();
+  Serial.printf("[BOOT] Boot count: %lu (Reason: %s)\n", (unsigned long)bootCount, getResetReasonStr().c_str());
+}
+
 void saveOfflineQueue() {
   if (littleFsReady) {
     File f = LittleFS.open("/offline_q.bin", "w");
@@ -2417,7 +2859,7 @@ void queueOfflineEvent(const char* eventType, const char* cardUid) {
 void flushOfflineQueue() {
   if (offlineQueueCount == 0 || WiFi.status() != WL_CONNECTED) return;
 
-  String url = String(cloudApiUrl);
+  String url = String(adrenalineCloudUrl);
   url.trim();
   if (url.length() < 8) return;
 
@@ -2431,20 +2873,33 @@ void flushOfflineQueue() {
   bool beginSuccess = false;
 
   if (isHttps) {
+    uint32_t freeHeap = ESP.getFreeHeap();
+    uint32_t maxBlock = ESP.getMaxAllocHeap();
+    if (freeHeap < 10500 || maxBlock < 4500) {
+      Serial.printf("[HEAP-GUARD] Low heap (%u B, max block %u B) before batch TLS; deferring flush.\n", freeHeap, maxBlock);
+      lastCloudStatus = "LOW_HEAP";
+      return;
+    }
     secureClient.setInsecure();
-    beginSuccess = http.begin(secureClient, url);
+    secureClient.setTimeout(15000);
+    beginSuccess = http.begin((WiFiClient&)secureClient, url);
   } else {
     beginSuccess = http.begin(plainClient, url);
   }
 
   if (beginSuccess) {
+    http.useHTTP10(true);
+    http.setReuse(false);
     http.setFollowRedirects(HTTPC_FORCE_FOLLOW_REDIRECTS);
     http.addHeader("Content-Type", "application/json");
-    http.addHeader("x-device-token", cloudDeviceToken);
-    http.setTimeout(12000); // 12s timeout to accommodate cloud latency / server response
+    http.addHeader("x-device-token", adrenalineDeviceToken);
+    http.setTimeout(15000); // 15s timeout to accommodate Render cold starts / TLS handshake
 
-    String payload = "{\"device_id\":\"" + String(deviceId) + "\",\"serial_number\":\"" + String(deviceSerial) + "\",\"claim_pin\":\"" + String(claimPinStr) + "\",\"batch\":[";
-    for (int i = 0; i < offlineQueueCount; i++) {
+    int batchLimit = (offlineQueueCount > 4) ? 4 : offlineQueueCount;
+    String payload;
+    payload.reserve(896);
+    payload = "{\"device_id\":\"" + String(deviceId) + "\",\"serial_number\":\"" + String(deviceSerial) + "\",\"claim_pin\":\"" + String(claimPinStr) + "\",\"batch\":[";
+    for (int i = 0; i < batchLimit; i++) {
       if (i > 0) payload += ",";
       payload += "{";
       payload += "\"event\":\"" + String(offlineQueue[i].event) + "\",";
@@ -2471,26 +2926,43 @@ void flushOfflineQueue() {
     payload += "\"rssi\":" + String(WiFi.RSSI()) + ",";
     payload += "\"ip\":\"" + WiFi.localIP().toString() + "\",";
     payload += "\"chip_id\":\"" + String(getChipId(), HEX) + "\",";
-    payload += "\"firmware_version\":\"" CURRENT_FIRMWARE_VERSION "\",";
+    payload += "\"firmware_version\":\"" + String(FIRMWARE_VERSION) + "\",";
     payload += "\"free_heap\":" + String(ESP.getFreeHeap()) + ",";
-    payload += "\"reset_reason\":\"esp32_code_" + String((int)esp_reset_reason()) + "\",";
+    payload += "\"reset_reason\":\"" + escapeJson(getResetReasonStr()) + "\",";
     payload += "\"rc522_ok\":" + String((rc522FirmwareVersion != 0x00 && rc522FirmwareVersion != 0xFF) ? "true" : "false") + ",";
     payload += "\"offline_queue_count\":" + String(offlineQueueCount) + ",";
-    payload += "\"boot_count\":" + String(bootCount) + "}";
+    payload += "\"boot_count\":" + String(bootCount);
+    if (cloudLogCount > 0) {
+      payload += ",\"device_logs\":[";
+      for (int i = 0; i < cloudLogCount; i++) {
+        if (i > 0) payload += ",";
+        payload += "\"" + escapeJson(String(cloudLogBuf[i])) + "\"";
+      }
+      payload += "]";
+    }
+    payload += "}";
 
     int code = http.POST(payload);
+    lastCloudHttpCode = code;
     if (code >= 200 && code < 300) {
-      Serial.printf("[OFFLINE-QUEUE] Batch sync accepted by cloud (%d games recovered)\n", offlineQueueCount);
-      offlineQueueCount = 0;
+      lastCloudStatus = "OK";
+      cloudLogCount = 0;
+      Serial.printf("[OFFLINE-QUEUE] Batch sync accepted by cloud (%d/%d games recovered)\n", batchLimit, offlineQueueCount);
+      int remaining = offlineQueueCount - batchLimit;
+      for (int i = 0; i < remaining; i++) {
+        offlineQueue[i] = offlineQueue[i + batchLimit];
+      }
+      offlineQueueCount = remaining;
       saveOfflineQueue();
-      cloudSyncPending = false;
+      if (offlineQueueCount == 0) {
+        adrenalineSyncPending = false;
+      }
       String response = http.getString();
-      updateAuthorizedCardsFromJson(response);
-      updateRfidWriteCmdFromJson(response);
-      checkForCloudOta(response);
-      parseCloudCommands(response);
+      processCloudSyncResponse(response);
     } else {
-      Serial.printf("[OFFLINE-QUEUE] Batch flush failed (HTTP %d). Will retry.\n", code);
+      lastCloudStatus = "ERR_" + String(code);
+      appendDeviceLog("ERR", "CLOUD", "Batch flush HTTP " + String(code) + " (" + http.errorToString(code) + ") Q=" + String(offlineQueueCount) + " Heap=" + String(ESP.getFreeHeap()) + "B");
+      Serial.printf("[OFFLINE-QUEUE] Batch flush failed (HTTP %d: %s). Will retry.\n", code, http.errorToString(code).c_str());
     }
     http.end();
     if (isHttps) secureClient.stop();
@@ -2500,17 +2972,17 @@ void flushOfflineQueue() {
 
 // ==================== PURE STATELESS TRANSCEIVER LOGIC ====================
 void sendCloudEvent(const char* eventType, const char* cardUid) {
-  String url = String(cloudApiUrl);
-  url.trim();
-  if (url.length() < 8) return; // Standalone mode: no external cloud sync configured
-
   if (WiFi.status() != WL_CONNECTED) {
     if (strcmp(eventType, "button_press") == 0) {
       queueOfflineEvent(eventType, cardUid);
-      cloudSyncPending = true;
+      adrenalineSyncPending = true;
     }
     return;
   }
+
+  String url = String(adrenalineCloudUrl);
+  url.trim();
+  if (url.length() < 8) return;
 
   Serial.printf("[CLOUD] Transmitting %s event -> %s\n", eventType, url.c_str());
 
@@ -2522,24 +2994,36 @@ void sendCloudEvent(const char* eventType, const char* cardUid) {
   WiFiClientSecure secureClient;
 
   if (isHttps) {
+    uint32_t freeHeap = ESP.getFreeHeap();
+    uint32_t maxBlock = ESP.getMaxAllocHeap();
+    if (freeHeap < 10500 || maxBlock < 4500) {
+      Serial.printf("[HEAP-GUARD] Low heap (%u B, max block %u B) before '%s' TLS; skipping.\n", freeHeap, maxBlock, eventType);
+      lastCloudStatus = "LOW_HEAP";
+      lastCloudSyncAttempt = millis();
+      return;
+    }
     secureClient.setInsecure(); // Skip SSL thumbprint validation
-    beginSuccess = http.begin(secureClient, url);
+    secureClient.setTimeout(15000);
+    beginSuccess = http.begin((WiFiClient&)secureClient, url);
   } else {
     beginSuccess = http.begin(plainClient, url);
   }
 
   if (beginSuccess) {
+    http.useHTTP10(true);
+    http.setReuse(false);
     http.setFollowRedirects(HTTPC_FORCE_FOLLOW_REDIRECTS);
     http.addHeader("Content-Type", "application/json");
-    http.addHeader("x-device-token", cloudDeviceToken);
-    http.setTimeout(12000); // 12s timeout for cloud response / TLS handshake
+    http.addHeader("x-device-token", adrenalineDeviceToken);
+    http.setTimeout(15000); // 15s timeout for Render cold start / TLS handshake
 
     // Pure stateless payload: sends event, trigger source, optional card uid, device id, rssi, and ip
-    String payload = "{";
+    String payload;
+    payload.reserve(640);
+    payload = "{";
     payload += "\"device_id\":\"" + String(deviceId) + "\",";
     payload += "\"serial_number\":\"" + String(deviceSerial) + "\",";
     payload += "\"claim_pin\":\"" + String(claimPinStr) + "\",";
-    payload += "\"firmware_version\":\"" CURRENT_FIRMWARE_VERSION "\",";
     payload += "\"event\":\"" + String(eventType) + "\",";
     if (cardUid != NULL && strlen(cardUid) > 0) {
       payload += "\"trigger\":\"rfid\",";
@@ -2554,44 +3038,165 @@ void sendCloudEvent(const char* eventType, const char* cardUid) {
     payload += "\"rssi\":" + String(WiFi.RSSI()) + ",";
     payload += "\"ip\":\"" + WiFi.localIP().toString() + "\",";
     payload += "\"chip_id\":\"" + String(getChipId(), HEX) + "\",";
+    payload += "\"firmware_version\":\"" + String(FIRMWARE_VERSION) + "\",";
     payload += "\"free_heap\":" + String(ESP.getFreeHeap()) + ",";
-    payload += "\"reset_reason\":\"esp32_code_" + String((int)esp_reset_reason()) + "\",";
+    payload += "\"reset_reason\":\"" + escapeJson(getResetReasonStr()) + "\",";
     payload += "\"rc522_ok\":" + String((rc522FirmwareVersion != 0x00 && rc522FirmwareVersion != 0xFF) ? "true" : "false") + ",";
     payload += "\"offline_queue_count\":" + String(offlineQueueCount) + ",";
     payload += "\"boot_count\":" + String(bootCount);
+    if (cloudLogCount > 0) {
+      payload += ",\"device_logs\":[";
+      for (int i = 0; i < cloudLogCount; i++) {
+        if (i > 0) payload += ",";
+        payload += "\"" + escapeJson(String(cloudLogBuf[i])) + "\"";
+      }
+      payload += "]";
+    }
     payload += "}";
 
     int httpCode = http.POST(payload);
+    lastCloudHttpCode = httpCode;
     if (httpCode >= 200 && httpCode < 300) {
+      lastCloudStatus = "OK";
+      wifiCloudFailures = 0;
+      activeCloudTransport = "WIFI";
+      cloudLogCount = 0;
       Serial.printf("[CLOUD] Event '%s' accepted by Cloud (HTTP %d)\n", eventType, httpCode);
       if (strcmp(eventType, "button_press") == 0 || strcmp(eventType, "rack_unlock") == 0) {
-        cloudSyncPending = false;
+        adrenalineSyncPending = false;
       }
       String response = http.getString();
-      updateAuthorizedCardsFromJson(response);
-      updateRfidWriteCmdFromJson(response);
-      checkForCloudOta(response);
-      parseCloudCommands(response);
+      Serial.printf("[CLOUD-RESPONSE] (%d bytes): %s\n", response.length(), response.c_str());
+      processCloudSyncResponse(response);
     } else {
+      wifiCloudFailures++;
+      lastCloudStatus = "ERR_" + String(httpCode);
+      appendDeviceLog("ERR", "CLOUD", String(eventType) + " HTTP " + String(httpCode) + " (" + http.errorToString(httpCode) + ") Heap=" + String(ESP.getFreeHeap()) + "B");
       Serial.printf("[CLOUD] Event failed (HTTP %d): %s\n", httpCode, http.errorToString(httpCode).c_str());
+      String errBody = http.getString();
+      if (errBody.length() > 0) {
+        Serial.printf("[CLOUD-ERR-BODY] %s\n", errBody.c_str());
+      }
     }
     http.end();
     if (isHttps) secureClient.stop();
   } else {
-    Serial.println("[CLOUD] Failed to begin HTTP connection");
+    Serial.println(F("[CLOUD] Failed to begin HTTP connection"));
   }
 
   lastCloudSyncAttempt = millis();
 }
 
+// ==================== SIM800L CELLULAR FAILOVER SYNC & API ====================
+void sendSimFailoverSync() {
+  if (!simEnabled || strlen(simRelayUrl) < 10) return;
+  lastSimSyncAttempt = millis();
+
+  String payload;
+  payload.reserve(768);
+  bool sendingBatch = (offlineQueueCount > 0);
+  int batchLimit = (offlineQueueCount > 4) ? 4 : offlineQueueCount;
+
+  if (sendingBatch) {
+    payload = "{\"device_id\":\"" + String(deviceId) + "\",\"serial_number\":\"" + String(deviceSerial) + "\",\"claim_pin\":\"" + String(claimPinStr) + "\",\"batch\":[";
+    for (int i = 0; i < batchLimit; i++) {
+      if (i > 0) payload += ",";
+      payload += "{\"event\":\"" + String(offlineQueue[i].event) + "\",\"trigger\":\"" + String(offlineQueue[i].trigger) + "\"";
+      if (strlen(offlineQueue[i].cardUid) > 0) {
+        payload += ",\"card_uid\":\"" + String(offlineQueue[i].cardUid) + "\"";
+        if (strlen(offlineQueue[i].staffName) > 0) {
+          payload += ",\"staff_name\":\"" + escapeJson(offlineQueue[i].staffName) + "\",\"staff_id\":\"" + escapeJson(offlineQueue[i].staffId) + "\"";
+        }
+      }
+      payload += ",\"date\":\"" + String(offlineQueue[i].date) + "\",\"time\":\"" + String(offlineQueue[i].time) + "\"";
+      if (strlen(offlineQueue[i].clientEventId) > 0) {
+        payload += ",\"client_event_id\":\"" + String(offlineQueue[i].clientEventId) + "\"";
+      }
+      payload += "}";
+    }
+    payload += "],";
+  } else {
+    payload = "{\"device_id\":\"" + String(deviceId) + "\",\"serial_number\":\"" + String(deviceSerial) + "\",\"claim_pin\":\"" + String(claimPinStr) + "\",\"event\":\"heartbeat\",\"trigger\":\"sim800l\",";
+  }
+
+  payload += "\"transport\":\"sim800l\",\"sim_csq\":" + String(simSignalCsq) + ",";
+  payload += "\"firmware_version\":\"" + String(FIRMWARE_VERSION) + "\",";
+  payload += "\"free_heap\":" + String(ESP.getFreeHeap()) + ",";
+  payload += "\"offline_queue_count\":" + String(offlineQueueCount) + ",";
+  payload += "\"boot_count\":" + String(bootCount) + "}";
+
+  String resp;
+  int code = sim800PostJson(String(simRelayUrl), adrenalineDeviceToken, payload, resp);
+  lastCloudHttpCode = code;
+  if (code >= 200 && code < 300) {
+    activeCloudTransport = "SIM800L";
+    lastCloudStatus = "OK_SIM";
+    adrenalineSyncPending = false;
+    if (sendingBatch) {
+      int remaining = offlineQueueCount - batchLimit;
+      for (int i = 0; i < remaining; i++) offlineQueue[i] = offlineQueue[i + batchLimit];
+      offlineQueueCount = remaining;
+      saveOfflineQueue();
+    }
+    appendDeviceLog("INFO", "SIM800L", "Failover sync OK (HTTP " + String(code) + ", CSQ=" + String(simSignalCsq) + ")");
+    if (resp.length() > 2) processCloudSyncResponse(resp);
+  } else {
+    lastCloudStatus = "SIM_ERR_" + String(code);
+    appendDeviceLog("ERR", "SIM800L", "Failover sync failed (code=" + String(code) + ", CSQ=" + String(simSignalCsq) + ")");
+  }
+}
+
+void handleSimConfig() {
+  if (server.hasArg("enabled")) {
+    String en = server.arg("enabled");
+    simEnabled = (en == "1" || en == "true" || en == "on");
+  }
+  if (server.hasArg("apn")) {
+    String a = server.arg("apn");
+    a.trim();
+    if (a.length() > 0) {
+      a.toCharArray(simApn, sizeof(simApn));
+    }
+  }
+  if (server.hasArg("relay_url")) {
+    String r = server.arg("relay_url");
+    r.trim();
+    r.toCharArray(simRelayUrl, sizeof(simRelayUrl));
+  }
+  saveSimConfig();
+  if (simEnabled) initSim800Serial();
+  appendDeviceLog("INFO", "SIM800L", "Config saved: enabled=" + String(simEnabled ? 1 : 0) + " apn=" + String(simApn));
+  server.send(200, "application/json", "{\"status\":\"ok\",\"sim_enabled\":" + String(simEnabled ? "true" : "false") + ",\"sim_apn\":\"" + escapeJson(String(simApn)) + "\",\"sim_relay_url\":\"" + escapeJson(String(simRelayUrl)) + "\"}");
+}
+
+void handleSimTest() {
+  initSim800Serial();
+  bool ok = sim800ProbeModem();
+  int httpCode = 0;
+  if (ok && strlen(simRelayUrl) >= 10 && server.arg("sync") == "1") {
+    String resp;
+    String payload = "{\"device_id\":\"" + String(deviceId) + "\",\"serial_number\":\"" + String(deviceSerial) + "\",\"event\":\"heartbeat\",\"trigger\":\"sim800l_test\",\"sim_csq\":" + String(simSignalCsq) + "}";
+    httpCode = sim800PostJson(String(simRelayUrl), adrenalineDeviceToken, payload, resp);
+    if (httpCode >= 200 && httpCode < 300 && resp.length() > 2) processCloudSyncResponse(resp);
+  }
+  String out = "{\"status\":\"" + String(ok ? "ok" : "error") + "\",\"sim_ready\":" + String(ok ? "true" : "false") +
+               ",\"sim_csq\":" + String(simSignalCsq) + ",\"http_code\":" + String(httpCode) + "}";
+  server.send(200, "application/json", out);
+}
+
 // ==================== SETUP ====================
 void setup() {
+  pinMode(LED_BUILTIN, OUTPUT);
+  pinMode(BUZZER_PIN, OUTPUT);
+  digitalWrite(BUZZER_PIN, LOW);
   pinMode(LED_RED_PIN, OUTPUT);
   pinMode(LED_GREEN_PIN, OUTPUT);
-  setRGB(false, false); // Start with LEDs OFF
-  pinMode(TEST_BUTTON_PIN, INPUT_PULLUP); // Onboard bench test button on GPIO 32
-  pinMode(LED_BUILTIN, OUTPUT);
-  digitalWrite(LED_BUILTIN, LOW);
+  pinMode(LED_BLUE_PIN, OUTPUT);
+  // Quick R -> G -> B power-on self-test flash (confirms all 3 RGB channels are wired)
+  setRGB(true, false, false);  delay(120);
+  setRGB(false, true, false);  delay(120);
+  setRGB(false, false, true);  delay(120);
+  setRGB(false, false, false); // Start with LEDs OFF
 
   Serial.begin(115200);
   delay(500);
@@ -2599,19 +3204,19 @@ void setup() {
   // Initialize hardware identity derived from silicon Chip ID
   initHardwareIdentity();
 
-  Serial.println("\n\n========================================");
-  Serial.println("   Smarthive Pool Controller (ESP32)");
+  Serial.println(F("\n\n========================================"));
+  Serial.println(F("   Smarthive Pool Controller Booting"));
   Serial.printf ("   Serial:     %s\n", deviceSerial);
   Serial.printf ("   Claim PIN:  %s\n", claimPinStr);
   Serial.printf ("   Device ID:  %s\n", deviceId);
   Serial.printf ("   SoftAP:     %s\n", apSSID);
-  Serial.println("========================================");
+  Serial.println(F("========================================"));
 
-  // 1. Initialize SPI bus and RC522 RFID / NFC Reader on VSPI (Pins 18, 19, 23, 5)
-  SPI.begin(18, 19, 23, RC522_SS_PIN);
+  // 1. Initialize VSPI bus and RC522 RFID / NFC Reader on GPIO 5
+  SPI.begin();
   delay(30);
 
-  activeCsPin = RC522_SS_PIN;
+  activeCsPin = RC522_SS_PIN; // GPIO 5
   mfrc522.PCD_Init(activeCsPin, RC522_RST_PIN);
   delay(40);
   rc522FirmwareVersion = mfrc522.PCD_ReadRegister(mfrc522.VersionReg);
@@ -2620,34 +3225,33 @@ void setup() {
   mfrc522.PCD_SetAntennaGain(mfrc522.RxGain_max);
   mfrc522.PCD_AntennaOn();
 
-  Serial.print("[RC522] RFID Reader Version: 0x");
+  Serial.print(F("[RC522] RFID Reader Version: 0x"));
   Serial.print(rc522FirmwareVersion, HEX);
   if (rc522FirmwareVersion == 0x91 || rc522FirmwareVersion == 0x92) {
-    Serial.println(" (Genuine RC522 connected on VSPI -> Pin 5, ready)");
+    Serial.println(F(" (Genuine RC522 connected on SDA -> GPIO 5)"));
   } else if (rc522FirmwareVersion == 0x12) {
-    Serial.println(" (Clone RC522 connected on VSPI -> Pin 5, ready)");
+    Serial.println(F(" (Clone RC522 connected on SDA -> GPIO 5, ready)"));
   } else if (rc522FirmwareVersion == 0x00 || rc522FirmwareVersion == 0xFF) {
-    Serial.println(" (WARNING: Reader NOT detected! Check 3.3V, GND, MOSI=23, MISO=19, SCK=18, SDA=5, RST=22)");
+    Serial.println(F(" (WARNING: Reader NOT detected! Check 3.3V, GND, MOSI=23, MISO=19, SCK=18, SDA=5, RST=22)"));
   } else {
-    Serial.println(" (Custom/Unknown Version)");
+    Serial.println(F(" (Custom/Unknown Version)"));
   }
 
-  // 2. Initialize MG996R Servo with ESP32 Hardware PWM Timers
-  ESP32PWM::allocateTimer(0);
-  ESP32PWM::allocateTimer(1);
-  ESP32PWM::allocateTimer(2);
-  ESP32PWM::allocateTimer(3);
-  lockServo.setPeriodHertz(50); // Standard 50Hz servo
-  lockServo.attach(SERVO_PIN, 500, 2500);
-  lockServo.write(SERVO_LOCKED_ANGLE);
-  delay(500);
-  lockServo.detach();
-  servoDetached = true;
-  servoState = SERVO_IDLE_DETACHED;
-  currentServoAngle = SERVO_LOCKED_ANGLE;
-  Serial.printf("[SERVO] Initialized on Pin %d - Locked at %d deg & Detached (0mA idle current)\n", SERVO_PIN, SERVO_LOCKED_ANGLE);
-
+  // Load EEPROM credentials & saved servo angles before positioning servo
   loadCredentials();
+  loadServoAngles();
+  loadServoHoldTime();
+  loadSimConfig();
+  initSim800Serial();
+
+  // 2. Initialize MG996R Servo on GPIO 13 (Set saved starting/locked angle gently then detach cleanly)
+  attachServoClean(servoStartAngle);
+  delay(500);
+  detachServoClean();
+  servoState = SERVO_IDLE_DETACHED;
+  currentServoAngle = servoStartAngle;
+  Serial.printf("[SERVO] Initialized on Pin %s - Locked at %d deg (End=%d deg) & Detached (0mA idle current)\n", "GPIO 13", servoStartAngle, servoEndAngle);
+
   loadBootCount();
   littleFsReady = LittleFS.begin(true);
   Serial.printf("[FS] LittleFS mount: %s\n", littleFsReady ? "OK" : "Unavailable (using EEPROM fallback)");
@@ -2656,9 +3260,12 @@ void setup() {
   loadOfflineQueue();
   loadAuthorizedCards();
   loadBlockedCards();
+  checkServoBrownoutOnBoot();
   configTime(3600, 0, "pool.ntp.org", "time.google.com"); // UTC+1 (WAT / Africa/Lagos)
 
   WiFi.mode(WIFI_AP_STA);
+  WiFi.setTxPower(WIFI_POWER_15dBm); // Trim peak Wi-Fi TX current (~40% lower spikes, anti-brownout)
+  WiFi.setSleep(false); // Disable modem sleep for fast, reliable TLS
   delay(100);
 
   // Explicitly configure SoftAP IP, Gateway, and Subnet to ensure phone DHCP succeeds reliably
@@ -2668,90 +3275,68 @@ void setup() {
 
   bool apStarted = WiFi.softAP(apSSID, apPassword);
   if (apStarted) {
-    Serial.println("[AP] Access Point ACTIVE");
-    Serial.print("     SSID: ");     Serial.println(apSSID);
-    Serial.print("     Password: "); Serial.println(apPassword);
-    Serial.print("     AP IP: ");    Serial.println(WiFi.softAPIP());
+    Serial.println(F("[AP] Access Point ACTIVE"));
+    Serial.print(F("     SSID: "));     Serial.println(apSSID);
+    Serial.print(F("     Password: ")); Serial.println(apPassword);
+    Serial.print(F("     AP IP: "));    Serial.println(WiFi.softAPIP());
 
     // Start DNS server redirecting all domain requests to AP IP for captive portal
     dnsServer.setErrorReplyCode(DNSReplyCode::NoError);
     dnsServer.start(DNS_PORT, "*", apIP);
-    Serial.println("[DNS] Captive Portal DNS Server started");
+    Serial.println(F("[DNS] Captive Portal DNS Server started"));
   } else {
-    Serial.println("[AP] Access Point FAILED to start");
+    Serial.println(F("[AP] Access Point FAILED to start"));
   }
 
   // Attempt router connection only if configured
   if (strlen(routerSSID) > 0) {
-    Serial.print("\n[STA] Connecting to router: ");
+    Serial.print(F("\n[STA] Connecting to router: "));
     Serial.println(routerSSID);
     WiFi.begin(routerSSID, routerPassword);
 
     int attempts = 0;
     while (WiFi.status() != WL_CONNECTED && attempts < 20) {
       delay(300);
-      Serial.print(".");
+      Serial.print(F("."));
       attempts++;
     }
 
     if (WiFi.status() == WL_CONNECTED) {
-      Serial.println("\n[STA] Router Connected!");
-      Serial.print("      IP: ");   Serial.println(WiFi.localIP());
-      Serial.print("      RSSI: "); Serial.print(WiFi.RSSI()); Serial.println(" dBm");
+      Serial.println(F("\n[STA] Router Connected!"));
+      Serial.print(F("      IP: "));   Serial.println(WiFi.localIP());
+      Serial.print(F("      RSSI: ")); Serial.print(WiFi.RSSI()); Serial.println(F(" dBm"));
+      lastWiFiConnectedStatus = true;
     } else {
-      Serial.println("\n[STA] Router connection timed out — keeping SoftAP active");
+      Serial.println(F("\n[STA] Router connection timed out — keeping SoftAP active"));
       WiFi.disconnect(false); // Stop background scanning loop to preserve SoftAP bandwidth
+      lastWiFiConnectedStatus = false;
     }
   } else {
-    Serial.println("\n[STA] No router SSID configured — connect to AP to configure network");
+    Serial.println(F("\n[STA] No router SSID configured — connect to AP to configure network"));
     WiFi.disconnect(false);
   }
 
-  // Initialize mDNS responder (http://smarthive.local)
-  if (MDNS.begin("smarthive")) {
-    MDNS.addService("http", "tcp", 80);
-    Serial.println("[mDNS] Responder started: http://smarthive.local");
-  }
-
-  // Native ESP32 Web OTA Firmware Updater (accessible via /update)
+  // Web OTA Firmware Updater (accessible via /update)
   server.on("/update", HTTP_GET, []() {
     if (!requireAuth()) return;
-    server.sendHeader("Connection", "close");
-    server.send(200, "text/html",
-      "<!DOCTYPE html><html><head><meta name='viewport' content='width=device-width,initial-scale=1'>"
-      "<title>ESP32 Firmware Update</title><style>"
-      "body{font-family:sans-serif;background:#0f172a;color:#f8fafc;display:flex;align-items:center;justify-content:center;height:100vh;margin:0;}"
-      ".card{background:#1e293b;padding:2rem;border-radius:1rem;border:1px solid #334155;text-align:center;max-width:400px;width:90%;}"
-      "h2{color:#38bdf8;margin-top:0;}input[type=file]{margin:1.5rem 0;color:#94a3b8;width:100%;}"
-      "input[type=submit]{background:#0284c7;color:#fff;border:none;padding:0.75rem 1.5rem;border-radius:0.5rem;font-weight:bold;cursor:pointer;width:100%;}"
-      "</style></head><body><div class='card'><h2>ESP32 Web OTA</h2><p>Upload compiled firmware (.bin)</p>"
-      "<form method='POST' action='/update' enctype='multipart/form-data'>"
-      "<input type='file' name='update' accept='.bin'><br><input type='submit' value='Upload & Flash Firmware'>"
-      "</form></div></body></html>");
+    server.send(200, "text/html", "<html><body style=\"font-family:sans-serif;background:#0f172a;color:#e2e8f0;padding:24px\"><h3>Smarthive Pool ESP32 OTA Update</h3><form method=\"POST\" action=\"/update\" enctype=\"multipart/form-data\"><input type=\"file\" name=\"update\" accept=\".bin\"><br><br><button type=\"submit\">Upload Firmware</button></form></body></html>");
   });
   server.on("/update", HTTP_POST, []() {
     if (!requireAuth()) return;
     server.sendHeader("Connection", "close");
-    server.send(200, "text/plain", (Update.hasError()) ? "FAIL" : "OK - Rebooting ESP32...");
-    delay(500);
+    server.send(200, "text/plain", (Update.hasError()) ? "UPDATE FAIL" : "UPDATE OK - REBOOTING");
+    delay(300);
     ESP.restart();
   }, []() {
     HTTPUpload& upload = server.upload();
     if (upload.status == UPLOAD_FILE_START) {
-      Serial.printf("[OTA] Update Start: %s\n", upload.filename.c_str());
-      if (!Update.begin(UPDATE_SIZE_UNKNOWN)) {
-        Update.printError(Serial);
-      }
+      Serial.printf("[OTA] Receiving firmware: %s\n", upload.filename.c_str());
+      if (!Update.begin(UPDATE_SIZE_UNKNOWN)) Update.printError(Serial);
     } else if (upload.status == UPLOAD_FILE_WRITE) {
-      if (Update.write(upload.buf, upload.currentSize) != upload.currentSize) {
-        Update.printError(Serial);
-      }
+      if (Update.write(upload.buf, upload.currentSize) != upload.currentSize) Update.printError(Serial);
     } else if (upload.status == UPLOAD_FILE_END) {
-      if (Update.end(true)) {
-        Serial.printf("[OTA] Update Success: %u bytes\n", upload.totalSize);
-      } else {
-        Update.printError(Serial);
-      }
+      if (Update.end(true)) Serial.printf("[OTA] Update Success: %u bytes\n", upload.totalSize);
+      else Update.printError(Serial);
     }
   });
   Serial.println("[OTA] Web Updater registered on /update");
@@ -2837,10 +3422,6 @@ void setup() {
     if (!requireAuth()) return;
     handleSave();
   });
-  server.on("/api/wifi/saved", HTTP_GET, []() {
-    if (!requireAuth()) return;
-    handleSavedWifiList();
-  });
   server.on("/api/wifi/connect", HTTP_POST, []() {
     if (!requireAuth()) return;
     handleWifiConnect();
@@ -2848,6 +3429,10 @@ void setup() {
   server.on("/api/wifi/forget", HTTP_POST, []() {
     if (!requireAuth()) return;
     handleWifiForget();
+  });
+  server.on("/api/saved-wifi", HTTP_GET, []() {
+    if (!requireAuth()) return;
+    handleSavedWifiList();
   });
   server.on("/api/counter/reset", HTTP_POST, []() {
     if (!requireAuth()) return;
@@ -2875,6 +3460,30 @@ void setup() {
     triggerServoDoorLock();
     server.send(200, "application/json", "{\"status\":\"ok\",\"servo\":\"unlocked\"}");
   });
+  server.on("/api/servo/config", HTTP_POST, []() {
+    if (!requireAuth()) return;
+    handleServoConfig();
+  });
+  server.on("/api/servo/config", HTTP_GET, []() {
+    if (!requireAuth()) return;
+    handleServoConfig();
+  });
+  server.on("/api/servo/stress", HTTP_POST, []() {
+    if (!requireAuth()) return;
+    handleServoStress();
+  });
+  server.on("/api/servo/stress", HTTP_GET, []() {
+    if (!requireAuth()) return;
+    handleServoStress();
+  });
+  server.on("/api/logs", HTTP_GET, []() {
+    if (!requireAuth()) return;
+    handleDeviceLogs();
+  });
+  server.on("/api/logs/clear", HTTP_POST, []() {
+    if (!requireAuth()) return;
+    handleDeviceLogsClear();
+  });
   server.on("/api/keepalive", HTTP_POST, []() {
     if (!requireAuth()) return;
     handleKeepAlive();
@@ -2883,6 +3492,20 @@ void setup() {
     if (!requireAuth()) return;
     handleKeepAlive();
   });
+  server.on("/api/sim/config", HTTP_POST, []() {
+    if (!requireAuth()) return;
+    handleSimConfig();
+  });
+  server.on("/api/sim/test", HTTP_POST, []() {
+    if (!requireAuth()) return;
+    handleSimTest();
+  });
+
+  // Login / Logout routes (public)
+  server.on("/login", HTTP_GET, handleLoginPage);
+  server.on("/api/login", HTTP_POST, handleLoginPost);
+  server.on("/logout", HTTP_GET, handleLogout);
+  server.on("/api/logout", HTTP_POST, handleLogout);
 
   // OS Captive portal detection endpoints
   server.on("/generate_204", HTTP_GET, []() {
@@ -2910,9 +3533,13 @@ void setup() {
 
   server.onNotFound(handleNotFound);
 
+  const char* authHeaderKeys[] = {"Cookie", "Authorization"};
+  server.collectHeaders(authHeaderKeys, 2);
+
   server.begin();
-  Serial.println("[HTTP] Web server started on port 80");
-  Serial.println("========================================\n");
+  Serial.println(F("[HTTP] Web server started on port 80"));
+  Serial.printf("[MEM] Boot Free Heap: %u B | Max Block: %u B\n", ESP.getFreeHeap(), ESP.getMaxAllocHeap());
+  Serial.println(F("========================================\n"));
 }
 
 // ==================== LOOP ====================
@@ -2920,9 +3547,9 @@ void loop() {
   dnsServer.processNextRequest();
   server.handleClient();
   updateLED();
+  updateBuzzer();
   updateNFC();
   updateServo();
-  updateTestButton();
   updateKeepAlive();
 
   static unsigned long lastPruneTime = 0;
@@ -2931,22 +3558,45 @@ void loop() {
     pruneOldReports();
   }
 
-  // Periodic heartbeat sync with Cloud Dashboard (if configured) or batch flush if offline events were queued
-  // Guarded by servoState == SERVO_IDLE_DETACHED to prevent simultaneous Servo PWM + Wi-Fi brownouts
-  if (strlen(cloudApiUrl) >= 8 && WiFi.status() == WL_CONNECTED && servoState == SERVO_IDLE_DETACHED) {
-    if (offlineQueueCount > 0) {
-      if (millis() - lastCloudSyncAttempt > 5000) {
-        flushOfflineQueue();
+  // Multi-Network Automatic Reconnect & Background Beacon Detection (Zero Reboots)
+  updateWiFiReconnect();
+
+  // Periodic heartbeat sync with Adrenaline Cloud (Wi-Fi primary, automatic SIM800L GPRS failover)
+  // Guarded by servoState == SERVO_IDLE_DETACHED + 800ms post-detach cap recharge window
+  if (servoState == SERVO_IDLE_DETACHED && (millis() - lastServoDetachMs >= SERVO_POST_DETACH_MS)) {
+    bool wifiOk = (WiFi.status() == WL_CONNECTED && lastWiFiConnectedStatus);
+    if (wifiOk && wifiCloudFailures < 2) {
+      if (offlineQueueCount > 0) {
+        if (millis() - lastCloudSyncAttempt > 5000) flushOfflineQueue();
+      } else if (adrenalineSyncPending) {
+        if (millis() - lastCloudSyncAttempt > 5000) sendCloudEvent("button_press", lastScannedUid == "None" ? "" : lastScannedUid.c_str());
+      } else if (millis() - lastCloudSyncAttempt > CLOUD_HEARTBEAT_INTERVAL) {
+        sendCloudEvent("heartbeat");
       }
-    } else if (cloudSyncPending) {
-      if (millis() - lastCloudSyncAttempt > 5000) {
-        sendCloudEvent("button_press", lastScannedUid == "None" ? "" : lastScannedUid.c_str());
+      performCloudOtaIfPending();
+    } else if (simEnabled && strlen(simRelayUrl) >= 10) {
+      unsigned long simGap = (offlineQueueCount > 0 || adrenalineSyncPending) ? 8000UL : 20000UL;
+      if (millis() - lastSimSyncAttempt >= simGap) {
+        sendSimFailoverSync();
       }
-    } else if (millis() - lastCloudSyncAttempt > CLOUD_HEARTBEAT_INTERVAL) {
-      sendCloudEvent("heartbeat");
+      // Periodically probe Wi-Fi recovery every 45s if Wi-Fi is still associated
+      if (wifiOk && (millis() - lastCloudSyncAttempt > 45000UL)) {
+        wifiCloudFailures = 0;
+      }
+    } else if (wifiOk) {
+      // Wi-Fi connected but SIM failover disabled — retry Wi-Fi normally
+      if (millis() - lastCloudSyncAttempt > 10000UL) {
+        wifiCloudFailures = 0;
+      }
+    } else {
+      activeCloudTransport = "OFFLINE";
     }
   }
 
-  // Multi-Network Automatic Reconnect & Background Beacon Detection (Zero Reboots)
-  updateWiFiReconnect();
+  // Idle low-heap recovery (all state is persisted in EEPROM/LittleFS)
+  if (servoState == SERVO_IDLE_DETACHED && ESP.getFreeHeap() < 5500) {
+    Serial.printf("[HEAP-GUARD] Critical low heap (%u B) while idle; rebooting cleanly...\n", ESP.getFreeHeap());
+    delay(200);
+    ESP.restart();
+  }
 }

@@ -357,9 +357,15 @@ export default function SignInPage() {
               </Link>
             </div>
 
-            <div className="mt-4 flex items-center justify-center gap-2 text-[11px] text-slate-500">
-              <ShieldCheck className="w-3.5 h-3.5 text-emerald-400" />
-              <span>Encrypted session on snookahub.com</span>
+            <div className="mt-4 flex flex-wrap items-center justify-center gap-x-3 gap-y-1 text-[11px] text-slate-500">
+              <span className="inline-flex items-center gap-1.5">
+                <ShieldCheck className="w-3.5 h-3.5 text-emerald-400" />
+                <span>Snooka by Smarthivetech Solutions</span>
+              </span>
+              <span aria-hidden="true">|</span>
+              <Link href="/privacy" className="text-slate-400 hover:text-emerald-400 underline-offset-2 hover:underline">
+                Privacy Policy
+              </Link>
             </div>
           </div>
         </motion.div>
