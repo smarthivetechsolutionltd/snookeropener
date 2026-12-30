@@ -364,8 +364,8 @@ bool keepAliveEnabled = false;
 
 // ==================== SNOOKAHUB CLOUD SYNC CONFIGURATION ====================
 // Production endpoint on SnookaHub.com (or LAN IP for local dev)
-char adrenalineCloudUrl[160] = "https://snookahub.com/api/snooker/sync";
-// char adrenalineCloudUrl[160] = "http://192.168.5.6:3000/api/snooker/sync";
+// char adrenalineCloudUrl[160] = "https://snookahub.com/api/snooker/sync";
+char adrenalineCloudUrl[160] = "http://192.168.5.6:3000/api/snooker/sync";
 
 const char* adrenalineDeviceToken = "adrenaline_snooker_secret_2026";
 bool adrenalineSyncPending = false;
